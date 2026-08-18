@@ -69,7 +69,7 @@ func (n *NodeGroup) MinSize(ctx context.Context) int {
 func (n *NodeGroup) TargetSize(ctx context.Context) (int, error) {
 	numInstances := 0
 	for _, instance := range n.instances {
-		if instance.Status != nil && instance.Status.State != cloudprovider.InstanceDeleting {
+		if instance.countsTowardTarget() {
 			numInstances += 1
 		}
 	}
@@ -172,7 +172,7 @@ func (n *NodeGroup) Debug(ctx context.Context) string {
 func (n *NodeGroup) Nodes(ctx context.Context) ([]cloudprovider.Instance, error) {
 	var instances []cloudprovider.Instance
 	for _, instance := range n.instances {
-		if instance.Status != nil {
+		if instance.visibleToAutoscaler() {
 			instances = append(instances, cloudprovider.Instance{
 				Id:     instance.Id,
 				Status: instance.Status,
