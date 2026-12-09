@@ -6,6 +6,7 @@ from textwrap import dedent
 import json
 import contextlib
 import random
+import re
 
 from ruamel.yaml import YAML
 
@@ -17,6 +18,19 @@ yaml = YAML(typ='safe', pure=True)
 TEST_AUTOSCALER_CONFIG = json.loads(os.getenv("TEST_AUTOSCALER_CONFIG_JSON") or "{}")
 POWER_OFF_ON_SCALE_DOWN = TEST_AUTOSCALER_CONFIG['power_off_on_scale_down'] if 'power_off_on_scale_down' in TEST_AUTOSCALER_CONFIG else os.getenv("POWER_OFF_ON_SCALE_DOWN") == "yes"
 POWER_ON_ON_SCALE_UP = TEST_AUTOSCALER_CONFIG['power_on_on_scale_up'] if 'power_on_on_scale_up' in TEST_AUTOSCALER_CONFIG else os.getenv("POWER_ON_ON_SCALE_UP") == "yes"
+
+
+def resolve_rke2_release(k8s_minor):
+    # Resolve once so the control plane and every new worker install the same release.
+    refs = subprocess.check_output([
+        "git", "ls-remote", "--tags", "--refs", "--sort=-version:refname",
+        "https://github.com/rancher/rke2.git", f"refs/tags/v{k8s_minor}.*+rke2r*",
+    ], text=True)
+    for ref in refs.splitlines():
+        tag = ref.rsplit("/", 1)[-1]
+        if re.fullmatch(rf"v{re.escape(k8s_minor)}\.\d+\+rke2r\d+", tag):
+            return tag
+    raise ValueError(f"No stable RKE2 release found for Kubernetes {k8s_minor}")
 
 
 def get_k8s_tfvars():
@@ -125,7 +139,7 @@ def test():
         else:
             setup.main(
                 name_prefix=name_prefix,
-                k8s_version=k8s_version,
+                rke2_version=resolve_rke2_release(k8s_version),
                 datacenter_id=datacenter_id,
                 with_bastion=with_bastion,
                 k8s_tfvars_config=get_k8s_tfvars()
