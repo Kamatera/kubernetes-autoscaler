@@ -37,11 +37,11 @@ type LimitRangeCalculator interface {
 
 type noopLimitsRangeCalculator struct{}
 
-func (lc *noopLimitsRangeCalculator) GetContainerLimitRangeItem(namespace string) (*corev1.LimitRangeItem, error) {
+func (*noopLimitsRangeCalculator) GetContainerLimitRangeItem(namespace string) (*corev1.LimitRangeItem, error) {
 	return nil, nil
 }
 
-func (lc *noopLimitsRangeCalculator) GetPodLimitRangeItem(namespace string) (*corev1.LimitRangeItem, error) {
+func (*noopLimitsRangeCalculator) GetPodLimitRangeItem(namespace string) (*corev1.LimitRangeItem, error) {
 	return nil, nil
 }
 
@@ -88,7 +88,7 @@ func (lc *limitsChecker) getLimitRangeItem(namespace string, limitType corev1.Li
 		if lrResource, lrHas := lrItem[resourceName]; lrHas {
 			resultResource, resultHas := result[resourceName]
 			if !resultHas {
-				result[resourceName] = lrResource.DeepCopy()
+				result[resourceName] = lrResource
 			} else {
 				result[resourceName] = picker(resultResource, lrResource)
 			}

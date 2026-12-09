@@ -18,29 +18,34 @@ package logic
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"slices"
 	"time"
 
 	"golang.org/x/time/rate"
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/fields"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/informers"
 	kube_client "k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/fake"
-	corescheme "k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/client-go/kubernetes/scheme"
 	typedcorev1 "k8s.io/client-go/kubernetes/typed/core/v1"
 	listersv1 "k8s.io/client-go/listers/core/v1"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/tools/record"
+	"k8s.io/client-go/util/workqueue"
 	"k8s.io/klog/v2"
 	"k8s.io/utils/set"
 
 	"k8s.io/autoscaler/vertical-pod-autoscaler/pkg/admission-controller/resource/pod/patch"
 	vpa_types "k8s.io/autoscaler/vertical-pod-autoscaler/pkg/apis/autoscaling.k8s.io/v1"
 	vpa_clientset "k8s.io/autoscaler/vertical-pod-autoscaler/pkg/client/clientset/versioned"
-	"k8s.io/autoscaler/vertical-pod-autoscaler/pkg/client/clientset/versioned/scheme"
+	vpa_scheme "k8s.io/autoscaler/vertical-pod-autoscaler/pkg/client/clientset/versioned/scheme"
 	vpa_lister "k8s.io/autoscaler/vertical-pod-autoscaler/pkg/client/listers/autoscaling.k8s.io/v1"
 	"k8s.io/autoscaler/vertical-pod-autoscaler/pkg/features"
 	"k8s.io/autoscaler/vertical-pod-autoscaler/pkg/target"
@@ -52,6 +57,9 @@ import (
 	"k8s.io/autoscaler/vertical-pod-autoscaler/pkg/utils/status"
 	vpa_api_util "k8s.io/autoscaler/vertical-pod-autoscaler/pkg/utils/vpa"
 )
+
+// TODO(omerap12): Should we make this configurable?
+const maxVPALookupRetries = 5
 
 // logDeprecationWarnings logs deprecation warnings for VPAs using deprecated modes
 func logDeprecationWarnings(vpa *vpa_types.VerticalPodAutoscaler) {
@@ -67,10 +75,19 @@ func logDeprecationWarnings(vpa *vpa_types.VerticalPodAutoscaler) {
 type Updater interface {
 	// RunOnce represents single iteration in the main-loop of Updater
 	RunOnce(context.Context)
+	// RunBoostWorker processes the startup boost unboost queue until ctx is cancelled.
+	RunBoostWorker(context.Context)
+	// PodAddHandler handles pod add events for the startup boost unboost queue.
+	PodAddHandler(obj any)
+	// PodUpdateHandler handles pod update events for the startup boost unboost queue.
+	PodUpdateHandler(oldObj, curObj any)
+	// ShutDown shuts down the boost work queue.
+	ShutDown()
 }
 
 type updater struct {
-	vpaLister                    vpa_lister.VerticalPodAutoscalerLister
+	// vpaIndexer must have the vpa_api_util.TargetRefIndex index registered.
+	vpaIndexer                   cache.Indexer
 	podLister                    listersv1.PodLister
 	eventRecorder                record.EventRecorder
 	restrictionFactory           restriction.PodsRestrictionFactory
@@ -82,12 +99,17 @@ type updater struct {
 	selectorFetcher              target.VpaTargetSelectorFetcher
 	useAdmissionControllerStatus bool
 	statusValidator              status.Validator
+	statusTimeout                time.Duration
 	controllerFetcher            controllerfetcher.ControllerFetcher
 	ignoredNamespaces            []string
 	infeasibleAttempts           map[types.UID]*vpa_types.RecommendedPodResources
 	defaultUpdateThreshold       float64
 	podLifetimeUpdateThreshold   time.Duration
 	evictAfterOOMThreshold       time.Duration
+	podInformer                  cache.SharedIndexInformer
+	cpuStartupBoostQueue         workqueue.TypedRateLimitingInterface[string]
+	// vpasByTarget is RunOnce's scratch space, kept across loops so the map is not reallocated; empty between loops.
+	vpasByTarget vpasByTargetController
 }
 
 // NewUpdater creates Updater with given configuration
@@ -95,7 +117,7 @@ func NewUpdater(
 	kubeClient kube_client.Interface,
 	vpaClient *vpa_clientset.Clientset,
 	kubeInformerFactory informers.SharedInformerFactory,
-	podLister listersv1.PodLister,
+	podInformerFactory informers.SharedInformerFactory,
 	minReplicasForEviction int,
 	evictionRateLimit float64,
 	evictionRateBurst int,
@@ -105,7 +127,9 @@ func NewUpdater(
 	defaultUpdateThreshold float64,
 	podLifetimeUpdateThreshold time.Duration,
 	evictAfterOOMThreshold time.Duration,
+	statusLeaseName string,
 	statusNamespace string,
+	statusTimeout time.Duration,
 	recommendationProcessor vpa_api_util.RecommendationProcessor,
 	evictionAdmission priority.PodEvictionAdmission,
 	selectorFetcher target.VpaTargetSelectorFetcher,
@@ -127,9 +151,10 @@ func NewUpdater(
 		inPlaceSkipDisruptionBudget,
 	)
 
-	return &updater{
-		vpaLister:                    vpa_api_util.NewVpasLister(vpaClient, make(chan struct{}), namespace),
-		podLister:                    podLister,
+	_, vpaIndexer := vpa_api_util.NewVpasListerWithIndexer(vpaClient, make(chan struct{}), namespace)
+	u := &updater{
+		vpaIndexer:                   vpaIndexer,
+		podLister:                    podInformerFactory.Core().V1().Pods().Lister(),
 		eventRecorder:                newEventRecorder(kubeClient),
 		restrictionFactory:           factory,
 		recommendationProcessor:      recommendationProcessor,
@@ -142,15 +167,33 @@ func NewUpdater(
 		useAdmissionControllerStatus: useAdmissionControllerStatus,
 		statusValidator: status.NewValidator(
 			kubeClient,
-			status.AdmissionControllerStatusName,
+			statusLeaseName,
 			statusNamespace,
 		),
+		statusTimeout:              statusTimeout,
 		infeasibleAttempts:         make(map[types.UID]*vpa_types.RecommendedPodResources),
 		ignoredNamespaces:          ignoredNamespaces,
 		defaultUpdateThreshold:     defaultUpdateThreshold,
 		podLifetimeUpdateThreshold: podLifetimeUpdateThreshold,
 		evictAfterOOMThreshold:     evictAfterOOMThreshold,
-	}, nil
+	}
+	if features.Enabled(features.CPUStartupBoost) {
+		u.podInformer = podInformerFactory.Core().V1().Pods().Informer()
+		u.cpuStartupBoostQueue = workqueue.NewTypedRateLimitingQueueWithConfig(
+			workqueue.NewTypedItemExponentialFailureRateLimiter[string](100*time.Millisecond, 1000*time.Second),
+			workqueue.TypedRateLimitingQueueConfig[string]{
+				Name: "cpu-startup-boost",
+			},
+		)
+		if _, err := u.podInformer.AddEventHandler(cache.ResourceEventHandlerFuncs{
+			AddFunc:    u.PodAddHandler,
+			UpdateFunc: u.PodUpdateHandler,
+		}); err != nil {
+			return nil, fmt.Errorf("adding Pod event handler: %w", err)
+		}
+	}
+
+	return u, nil
 }
 
 // RunOnce represents single iteration in the main-loop of Updater
@@ -159,28 +202,31 @@ func (u *updater) RunOnce(ctx context.Context) {
 	defer timer.ObserveTotal()
 
 	if u.useAdmissionControllerStatus {
-		isValid, err := u.statusValidator.IsStatusValid(ctx, status.AdmissionControllerStatusTimeout)
+		isValid, err := u.statusValidator.IsStatusValid(ctx, u.statusTimeout)
 		if err != nil {
 			klog.ErrorS(err, "Error getting Admission Controller status. Skipping update loop")
+			metrics_updater.RecordAdmissionControllerStatusInvalid("error")
 			return
 		}
 		if !isValid {
-			klog.V(0).InfoS("Admission Controller status is not valid. Skipping update loop", "timeout", status.AdmissionControllerStatusTimeout)
+			klog.V(0).InfoS("Admission Controller status is not valid. Skipping update loop", "timeout", u.statusTimeout)
+			metrics_updater.RecordAdmissionControllerStatusInvalid("invalid")
 			return
 		}
 	}
 
-	vpaList, err := u.vpaLister.List(labels.Everything())
+	vpaList, err := vpa_lister.NewVerticalPodAutoscalerLister(u.vpaIndexer).List(labels.Everything())
 	if err != nil {
 		klog.ErrorS(err, "Failed to get VPA list")
 		klog.FlushAndExit(klog.ExitFlushTimeout, 1)
 	}
 	timer.ObserveStep("ListVPAs")
 
-	vpas := make([]*vpa_api_util.VpaWithSelector, 0)
-
 	inPlaceFeatureEnabled := features.Enabled(features.InPlace)
-	cpuStartupBoostFeatureEnabled := features.Enabled(features.CPUStartupBoost)
+	if u.vpasByTarget == nil {
+		u.vpasByTarget = make(vpasByTargetController, len(vpaList))
+	}
+	defer clear(u.vpasByTarget)
 	for _, vpa := range vpaList {
 		if slices.Contains(u.ignoredNamespaces, vpa.Namespace) {
 			klog.V(3).InfoS("Skipping VPA object in ignored namespace", "vpa", klog.KObj(vpa), "namespace", vpa.Namespace)
@@ -189,28 +235,23 @@ func (u *updater) RunOnce(ctx context.Context) {
 		// Log deprecation warnings for VPAs using deprecated modes
 		logDeprecationWarnings(vpa)
 
-		updateMode := vpa_api_util.GetUpdateMode(vpa)
-		if updateMode != vpa_types.UpdateModeRecreate &&
-			updateMode != vpa_types.UpdateModeAuto && //nolint:staticcheck
-			updateMode != vpa_types.UpdateModeInPlaceOrRecreate &&
-			updateMode != vpa_types.UpdateModeInPlace &&
-			!vpa_api_util.HasStartupBoost(vpa) {
+		if !hasUpdatableMode(vpa) {
 			klog.V(3).InfoS("Skipping VPA object because its mode is not  \"InPlaceOrRecreate\", \"InPlace\", \"Recreate\" or \"Auto\" and it doesn't have startupBoost configured", "vpa", klog.KObj(vpa))
+			continue
+		}
+		if vpa.Spec.TargetRef == nil {
+			klog.V(5).InfoS("Skipping VPA object because targetRef is not defined. If this is a v1beta1 object, switch to v1", "vpa", klog.KObj(vpa))
 			continue
 		}
 		selector, err := u.selectorFetcher.Fetch(ctx, vpa)
 		if err != nil {
-			klog.V(3).InfoS("Skipping VPA object because we cannot fetch selector", "vpa", klog.KObj(vpa))
+			klog.V(3).ErrorS(err, "Skipping VPA object because we cannot fetch selector", "vpa", klog.KObj(vpa))
 			continue
 		}
-
-		vpas = append(vpas, &vpa_api_util.VpaWithSelector{
-			Vpa:      vpa,
-			Selector: selector,
-		})
+		u.vpasByTarget.add(vpa, selector)
 	}
 
-	if len(vpas) == 0 {
+	if len(u.vpasByTarget) == 0 {
 		klog.V(0).InfoS("No VPA objects to process")
 		if u.evictionAdmission != nil {
 			u.evictionAdmission.CleanUp()
@@ -230,9 +271,9 @@ func (u *updater) RunOnce(ctx context.Context) {
 	livePodUIDs := set.New[types.UID]()
 	for _, pod := range allLivePods {
 		livePodUIDs.Insert(pod.UID)
-		controllingVPA := vpa_api_util.GetControllingVPAForPod(ctx, pod, vpas, u.controllerFetcher)
+		controllingVPA := u.controllingVPAForPod(ctx, pod, u.vpasByTarget)
 		if controllingVPA != nil {
-			controlledPods[controllingVPA.Vpa] = append(controlledPods[controllingVPA.Vpa], pod)
+			controlledPods[controllingVPA] = append(controlledPods[controllingVPA], pod)
 		}
 	}
 
@@ -276,47 +317,19 @@ func (u *updater) RunOnce(ctx context.Context) {
 			klog.ErrorS(err, "Failed to get creator maps")
 			continue
 		}
+		metrics_updater.InitCounters(vpaSize, vpa.Name, vpa.Namespace, updateMode)
 
 		inPlaceLimiter := u.restrictionFactory.NewPodsInPlaceRestriction(creatorToSingleGroupStatsMap, podToReplicaCreatorMap)
-		podsAvailableForUpdate := make([]*corev1.Pod, 0)
-		podsToUnboost := make([]*corev1.Pod, 0)
 		withInPlaceUpdated := false
 
-		if cpuStartupBoostFeatureEnabled && vpa_api_util.HasStartupBoost(vpa) {
-			// First, handle unboosting for pods that have finished their startup period.
-			for _, pod := range livePods {
-				if len(vpa_api_util.GetExpiredStartupCPUBoostAnnotations(pod, vpa)) > 0 {
-					podsToUnboost = append(podsToUnboost, pod)
-				}
-				if !vpa_api_util.PodHasCPUBoostInProgressAnnotation(pod) {
-					podsAvailableForUpdate = append(podsAvailableForUpdate, pod)
-				}
-			}
-
-			// Perform unboosting
-			for _, pod := range podsToUnboost {
-				if inPlaceLimiter.CanUnboost(pod, vpa) {
-					klog.V(2).InfoS("Unboosting pod", "pod", klog.KObj(pod))
-					err = u.inPlaceRateLimiter.Wait(ctx)
-					if err != nil {
-						klog.V(0).InfoS("In-place rate limiter wait failed for unboosting", "error", err)
-						return
-					}
-					err := inPlaceLimiter.InPlaceUpdate(pod, vpa, u.eventRecorder)
-					if err != nil {
-						klog.V(0).InfoS("Unboosting failed", "error", err, "pod", klog.KObj(pod))
-						metrics_updater.RecordFailedInPlaceUpdate(vpaSize, vpa.Name, vpa.Namespace, "UnboostError")
-					} else {
-						klog.V(2).InfoS("Successfully unboosted pod", "pod", klog.KObj(pod))
-						withInPlaceUpdated = true
-						metrics_updater.AddInPlaceUpdatedPod(vpaSize, vpa.Name, vpa.Namespace)
-					}
-				}
-			}
-		} else {
-			// CPU Startup Boost is not enabled or configured for this VPA,
-			// so all live pods are available for potential standard VPA updates.
-			podsAvailableForUpdate = livePods
+		// Exclude pods with an active CPU startup boost from standard eviction/in-place processing.
+		// These pods are handled separately by the RunBoostWorker queue, which unbooosts them
+		// via in-place update once the boost duration expires — avoiding unnecessary evictions.
+		podsAvailableForUpdate := livePods
+		if features.Enabled(features.CPUStartupBoost) && vpa_api_util.HasStartupBoost(vpa) {
+			podsAvailableForUpdate = filterPods(livePods, func(pod *corev1.Pod) bool {
+				return !vpa_api_util.PodHasCPUBoostInProgressAnnotation(pod)
+			})
 		}
 
 		if updateMode == vpa_types.UpdateModeOff || updateMode == vpa_types.UpdateModeInitial {
@@ -330,7 +343,7 @@ func (u *updater) RunOnce(ctx context.Context) {
 		withEvictable := false
 
 		if (updateMode == vpa_types.UpdateModeInPlaceOrRecreate) || (updateMode == vpa_types.UpdateModeInPlace && inPlaceFeatureEnabled) {
-			podsForInPlace = u.getPodsUpdateOrder(filterNonInPlaceUpdatablePods(podsAvailableForUpdate, inPlaceLimiter, vpa, u.infeasibleAttempts), vpa)
+			podsForInPlace = u.getPodsUpdateOrder(filterNonInPlaceUpdatablePods(podsAvailableForUpdate, inPlaceLimiter, vpa, len(livePods), u.infeasibleAttempts, u.eventRecorder), vpa)
 			inPlaceUpdatablePodsCounter.Add(vpaSize, len(podsForInPlace))
 			if len(podsForInPlace) > 0 {
 				withInPlaceUpdatable = true
@@ -370,10 +383,9 @@ func (u *updater) RunOnce(ctx context.Context) {
 				continue
 
 			case utils.InPlaceInfeasibleCached:
-				// this can only be happening for InPlace mode
+				// This should be unreachable — filterNonInPlaceUpdatablePods already handles InPlaceInfeasibleCached and filters those pods out.
 				klog.V(2).InfoS("In-place update infeasible, no resource is lower in new recommendation, skipping pod", "pod", klog.KObj(pod))
 				continue
-
 			case utils.InPlaceInfeasible:
 				// This should only happen for InPlace mode
 				// Status is Infeasible, but recommendation has changed
@@ -402,16 +414,7 @@ func (u *updater) RunOnce(ctx context.Context) {
 				reason := "InPlaceUpdateError"
 				// For InPlace mode, don't evict pods even if we get an error
 				if updateMode == vpa_types.UpdateModeInPlace {
-					// TODO: check for an admission plugin error because of OS and node capacity checks
-					// Check if it's an infeasibility error
-					// infeasible patches are rejected at API server level (soon),
-					// so spec.resources remains unchanged. We must track the attempted
-					// recommendation to prevent infinite retry loops.
-					// This work is still in progress (https://github.com/kubernetes/kubernetes/pull/136043)
-					// Currently isInfeasibleError return false
 					if isInfeasibleError(err) {
-						// TODO: this will be changed when we know how errors shoule be look like
-						// depends on https://github.com/kubernetes/kubernetes/pull/136043
 						reason = "InPlaceUpdateInfeasible"
 						u.recordInfeasibleAttempt(pod, vpa)
 					}
@@ -479,6 +482,212 @@ func (u *updater) recordInfeasibleAttempt(pod *corev1.Pod, vpa *vpa_types.Vertic
 	klog.V(2).InfoS("Recorded infeasible attempt, will retry when recommendation changes", "pod", klog.KObj(pod))
 }
 
+func (u *updater) PodAddHandler(obj any) {
+	pod, ok := obj.(*corev1.Pod)
+	if !ok {
+		klog.InfoS("Expected Pod", "got", obj)
+		return
+	}
+	if vpa_api_util.IsPodReady(pod) && vpa_api_util.PodHasCPUBoostInProgressAnnotation(pod) && !slices.Contains(u.ignoredNamespaces, pod.Namespace) {
+		u.enqueuePod(pod)
+	}
+}
+
+func (u *updater) PodUpdateHandler(_, curObj any) {
+	curPod, ok := curObj.(*corev1.Pod)
+	if !ok {
+		klog.InfoS("Expected Pod", "got", curObj)
+		return
+	}
+
+	if vpa_api_util.IsPodReady(curPod) && vpa_api_util.PodHasCPUBoostInProgressAnnotation(curPod) && !slices.Contains(u.ignoredNamespaces, curPod.Namespace) {
+		u.enqueuePod(curPod)
+	}
+}
+
+func (u *updater) enqueuePod(obj any) {
+	key, err := cache.MetaNamespaceKeyFunc(obj)
+	if err != nil {
+		return
+	}
+	u.cpuStartupBoostQueue.Add(key)
+}
+
+func (u *updater) RunBoostWorker(ctx context.Context) {
+	logger := klog.FromContext(ctx).WithName("boost-worker")
+	ctx = klog.NewContext(ctx, logger)
+	if !cache.WaitForCacheSync(ctx.Done(), u.podInformer.HasSynced) {
+		klog.ErrorS(nil, "Failed to sync pod informer cache")
+		return
+	}
+	for u.processNextBoostItem(ctx) {
+	}
+	logger.Info("VPA updater is shutting down")
+}
+
+func (u *updater) ShutDown() {
+	u.cpuStartupBoostQueue.ShutDown()
+}
+
+func (u *updater) processNextBoostItem(ctx context.Context) bool {
+	key, quit := u.cpuStartupBoostQueue.Get()
+	if quit {
+		return false
+	}
+	defer u.cpuStartupBoostQueue.Done(key)
+
+	logger := klog.FromContext(ctx)
+
+	namespace, name, err := cache.SplitMetaNamespaceKey(key)
+	if err != nil {
+		logger.Error(err, "Failed to split key", "key", key)
+		u.cpuStartupBoostQueue.Forget(key)
+		return true
+	}
+	pod, err := u.podLister.Pods(namespace).Get(name)
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			logger.V(4).Info("Pod no longer exists, skipping", "key", key)
+			u.cpuStartupBoostQueue.Forget(key)
+			return true
+		}
+		// other transient error we should retry
+		logger.Error(err, "Failed to get pod", "pod", name, "namespace", namespace)
+		u.cpuStartupBoostQueue.AddRateLimited(key)
+		return true
+	}
+
+	logger = logger.WithValues("pod", klog.KObj(pod))
+
+	if !vpa_api_util.PodHasCPUBoostInProgressAnnotation(pod) {
+		logger.V(4).Info("Pod is not in boosted state, skipping")
+		u.cpuStartupBoostQueue.Forget(key)
+		return true
+	}
+
+	vpa, selector := u.getControllingVPAForPod(ctx, pod)
+	if vpa == nil {
+		if u.cpuStartupBoostQueue.NumRequeues(key) > maxVPALookupRetries {
+			logger.V(2).Info("No controlling VPA found for pod after retries, deferring until next resync", "maxRetries", maxVPALookupRetries)
+			u.cpuStartupBoostQueue.Forget(key)
+			return true
+		}
+		logger.V(4).Info("No controlling VPA found for pod, re-enqueueing")
+		u.cpuStartupBoostQueue.AddRateLimited(key)
+		return true
+	}
+
+	expiredAnnotations := vpa_api_util.GetExpiredStartupCPUBoostAnnotations(pod, vpa)
+	if len(expiredAnnotations) > 0 {
+		logger.V(4).Info("Found expired boost annotations", "count", len(expiredAnnotations))
+		allPodsPerVPA, err := u.podLister.Pods(namespace).List(selector)
+		if err != nil {
+			logger.Error(err, "Failed to list pods for VPA", "vpa", klog.KObj(vpa))
+			u.cpuStartupBoostQueue.AddRateLimited(key)
+			return true
+		}
+		livePods := filterDeletedPods(allPodsPerVPA)
+		vpaSize := len(livePods)
+
+		creatorToSingleGroupStatsMap, podToReplicaCreatorMap, err := u.restrictionFactory.GetCreatorMaps(livePods, vpa)
+		if err != nil {
+			logger.Error(err, "Failed to get creator maps for unboosting")
+			u.cpuStartupBoostQueue.AddRateLimited(key)
+			return true
+		}
+		inPlaceLimiter := u.restrictionFactory.NewPodsInPlaceRestriction(creatorToSingleGroupStatsMap, podToReplicaCreatorMap)
+
+		if !inPlaceLimiter.CanUnboost(pod, vpa) {
+			logger.V(4).Info("Cannot unboost pod yet, re-enqueueing")
+			u.cpuStartupBoostQueue.AddRateLimited(key)
+			return true
+		}
+
+		logger.V(2).Info("Unboosting pod")
+		if err := u.inPlaceRateLimiter.Wait(ctx); err != nil {
+			logger.Error(err, "In-place rate limiter wait failed for unboosting")
+			u.cpuStartupBoostQueue.AddRateLimited(key)
+			return true
+		}
+		if err := inPlaceLimiter.InPlaceUpdate(pod, vpa, u.eventRecorder); err != nil {
+			logger.Error(err, "Unboosting failed")
+			metrics_updater.RecordFailedInPlaceUpdate(vpaSize, vpa.Name, vpa.Namespace, "UnboostError")
+			u.cpuStartupBoostQueue.AddRateLimited(key)
+			return true
+		}
+		logger.V(2).Info("Successfully unboosted pod")
+		metrics_updater.AddInPlaceUpdatedPod(vpaSize, vpa.Name, vpa.Namespace)
+		u.cpuStartupBoostQueue.Forget(key)
+		return true
+	}
+
+	remaining := vpa_api_util.GetBoostRemainingDuration(pod, vpa)
+	if remaining > 0 {
+		logger.V(4).Info("Boost still active, re-enqueueing", "remainingDuration", remaining)
+		u.cpuStartupBoostQueue.Forget(key)
+		u.cpuStartupBoostQueue.AddAfter(key, remaining)
+	} else if len(expiredAnnotations) == 0 && vpa_api_util.PodHasCPUBoostInProgressAnnotation(pod) {
+		// Pod has boost annotations but neither expired nor remaining — likely the pod
+		// is not yet Ready in the lister cache. Re-enqueue to retry shortly.
+		logger.V(4).Info("Pod has boost annotations but not yet Ready in cache, re-enqueueing")
+		u.cpuStartupBoostQueue.AddRateLimited(key)
+	} else {
+		logger.V(4).Info("No remaining boost duration")
+		u.cpuStartupBoostQueue.Forget(key)
+	}
+	return true
+}
+
+// getControllingVPAForPod returns the VPA controlling pod and its selector, or
+// a nil VPA if there is none. Unlike RunOnce, the selector of each candidate VPA
+// is fetched on demand.
+func (u *updater) getControllingVPAForPod(ctx context.Context, pod *corev1.Pod) (*vpa_types.VerticalPodAutoscaler, labels.Selector) {
+	finder := vpa_api_util.NewControllingVPAFinder(u.vpaIndexer, u.selectorFetcher, u.controllerFetcher, nil)
+	return finder.GetControllingVPAForPod(ctx, pod)
+}
+
+// controllingVPAForPod returns the strongest VPA in vpasByTarget that targets
+// pod's parent controller and whose selector matches pod, or nil if there is none.
+func (u *updater) controllingVPAForPod(ctx context.Context, pod *corev1.Pod, vpasByTarget vpasByTargetController) *vpa_types.VerticalPodAutoscaler {
+	parentController, err := vpa_api_util.FindParentControllerForPod(ctx, pod, u.controllerFetcher)
+	if err != nil {
+		klog.ErrorS(err, "Failed to get parent controller for pod", "pod", klog.KObj(pod))
+		return nil
+	}
+	if parentController == nil {
+		return nil
+	}
+	podLabels := labels.Set(pod.GetLabels())
+	var controlling *vpa_types.VerticalPodAutoscaler
+	for _, candidate := range vpasByTarget[parentController.ControllerKey] {
+		if vpa_api_util.Stronger(candidate.Vpa, controlling) &&
+			vpa_api_util.PodLabelsMatchVPA(pod.Namespace, podLabels, candidate.Vpa.Namespace, candidate.Selector) {
+			controlling = candidate.Vpa
+		}
+	}
+	return controlling
+}
+
+// hasUpdatableMode reports whether the VPA's update mode (or startup boost
+// configuration) requires the updater to act on its Pods.
+func hasUpdatableMode(vpa *vpa_types.VerticalPodAutoscaler) bool {
+	updateMode := vpa_api_util.GetUpdateMode(vpa)
+	return updateMode == vpa_types.UpdateModeRecreate ||
+		updateMode == vpa_types.UpdateModeAuto || //nolint:staticcheck
+		updateMode == vpa_types.UpdateModeInPlaceOrRecreate ||
+		updateMode == vpa_types.UpdateModeInPlace ||
+		vpa_api_util.HasStartupBoost(vpa)
+}
+
+// vpasByTargetController holds the VPAs RunOnce acts on, with their selectors
+// fetched up front, keyed by the controller their targetRef points to.
+type vpasByTargetController map[controllerfetcher.ControllerKey][]vpa_api_util.VpaWithSelector
+
+func (m vpasByTargetController) add(vpa *vpa_types.VerticalPodAutoscaler, selector labels.Selector) {
+	key := controllerfetcher.ControllerKey{Namespace: vpa.Namespace, Kind: vpa.Spec.TargetRef.Kind, Name: vpa.Spec.TargetRef.Name}
+	m[key] = append(m[key], vpa_api_util.VpaWithSelector{Vpa: vpa, Selector: selector})
+}
+
 func getRateLimiter(rateLimit float64, rateLimitBurst int) *rate.Limiter {
 	var rateLimiter *rate.Limiter
 	if rateLimit <= 0 {
@@ -522,26 +731,25 @@ func filterPods(pods []*corev1.Pod, predicate func(*corev1.Pod) bool) []*corev1.
 	return result
 }
 
-func filterNonInPlaceUpdatablePods(pods []*corev1.Pod, inplaceRestriction restriction.PodsInPlaceRestriction, vpa *vpa_types.VerticalPodAutoscaler, infeasibleAttempts map[types.UID]*vpa_types.RecommendedPodResources) []*corev1.Pod {
+func filterNonInPlaceUpdatablePods(pods []*corev1.Pod, inplaceRestriction restriction.PodsInPlaceRestriction, vpa *vpa_types.VerticalPodAutoscaler, vpaCount int, infeasibleAttempts map[types.UID]*vpa_types.RecommendedPodResources, eventRecorder record.EventRecorder) []*corev1.Pod {
 	return filterPods(pods, func(pod *corev1.Pod) bool {
 		updateMode := *vpa.Spec.UpdatePolicy.UpdateMode
 		decision := inplaceRestriction.CanInPlaceUpdate(pod, vpa, infeasibleAttempts)
 		switch decision {
 		case utils.InPlaceApproved:
 			return true
-		case utils.InPlaceInfeasible:
-			// For InPlace mode, include infeasible pods to retry (no backoff for alpha)
+		case utils.InPlaceInfeasible, utils.InPlaceDeferred:
+			// For InPlace mode, include infeasible/deferred pods to retry (no backoff for alpha)
+			// or to check if recommendation changed and apply a new patch while a previous update is in progress
 			return updateMode == vpa_types.UpdateModeInPlace
 		case utils.InPlaceEvict:
 			// For InPlaceOrRecreate, include so they can be redirected to eviction in the loop
 			return updateMode == vpa_types.UpdateModeInPlaceOrRecreate
-		case utils.InPlaceDeferred:
-			// For InPlace mode, include deferred pods so we can check if recommendation
-			// changed and apply a new patch while a previous update is in progress
-			return updateMode == vpa_types.UpdateModeInPlace
 		case utils.InPlaceInfeasibleCached:
 			// Cached infeasibility means we've already determined this pod cannot be
 			// updated in-place and cached the result to avoid redundant checks
+			eventRecorder.Event(pod, corev1.EventTypeNormal, "InPlaceResizeSkipped", "Previously recorded in-place update was infeasible, current recommendation is not lower than previous, skipping resize")
+			metrics_updater.RecordInPlaceInfeasibleCached(vpaCount, vpa.Name, vpa.Namespace)
 			return false
 		default:
 			return false
@@ -559,21 +767,19 @@ func filterDeletedPods(pods []*corev1.Pod) []*corev1.Pod {
 	})
 }
 
-// NewPodLister creates a new PodLister that lists pods based on the provided kubeClient and namespace.
-// It filters out pods that are not scheduled (spec.nodeName is empty) and pods that are in Succeeded or Failed phase, as these pods are not relevant for eviction or in-place updates.
-func NewPodLister(kubeClient kube_client.Interface, namespace string, stopCh <-chan struct{}) listersv1.PodLister {
-	selector := fields.ParseSelectorOrDie("spec.nodeName!=" + "" + ",status.phase!=" +
-		string(corev1.PodSucceeded) + ",status.phase!=" + string(corev1.PodFailed))
-	podListWatch := cache.NewListWatchFromClient(kubeClient.CoreV1().RESTClient(), "pods", namespace, selector)
-	store := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
-	podLister := listersv1.NewPodLister(store)
-	podReflector := cache.NewReflector(podListWatch, &corev1.Pod{}, store, time.Hour)
-	go podReflector.Run(stopCh)
-
-	return podLister
-}
-
 func newEventRecorder(kubeClient kube_client.Interface) record.EventRecorder {
+	// The VPA client scheme may already be in use by the watch decoder.
+	eventScheme := runtime.NewScheme()
+	metav1.AddToGroupVersion(eventScheme, corev1.SchemeGroupVersion)
+	if err := vpa_scheme.AddToScheme(eventScheme); err != nil {
+		klog.ErrorS(err, "Error adding VPA scheme")
+		klog.FlushAndExit(klog.ExitFlushTimeout, 1)
+	}
+	if err := scheme.AddToScheme(eventScheme); err != nil {
+		klog.ErrorS(err, "Error adding core scheme")
+		klog.FlushAndExit(klog.ExitFlushTimeout, 1)
+	}
+
 	eventBroadcaster := record.NewBroadcaster()
 	eventBroadcaster.StartStructuredLogging(4)
 	if _, isFake := kubeClient.(*fake.Clientset); !isFake {
@@ -582,19 +788,28 @@ func newEventRecorder(kubeClient kube_client.Interface) record.EventRecorder {
 		eventBroadcaster.StartRecordingToSink(&typedcorev1.EventSinkImpl{Interface: kubeClient.CoreV1().Events("")})
 	}
 
-	vpascheme := scheme.Scheme
-	if err := corescheme.AddToScheme(vpascheme); err != nil {
-		klog.ErrorS(err, "Error adding core scheme")
-		klog.FlushAndExit(klog.ExitFlushTimeout, 1)
-	}
-
-	return eventBroadcaster.NewRecorder(vpascheme, corev1.EventSource{Component: "vpa-updater"})
+	return eventBroadcaster.NewRecorder(eventScheme, corev1.EventSource{Component: "vpa-updater"})
 }
 
-// isInfeasibleError checks if an error indicates the resize is infeasible.
-// Infeasible error detection at the admission controller level is still in progress
-// (https://github.com/kubernetes/kubernetes/pull/136043).
-// This is just a placeholder until that work lands and we know the exact error format.
+// isInfeasibleError checks if an error indicates the resize is infeasible
+// due to insufficient node capacity, as reported by the PodResizeValidator
+// admission plugin (available from Kubernetes 1.36).
+// See https://issues.k8s.io/136043
 func isInfeasibleError(err error) bool {
+	var statusErr *apierrors.StatusError
+	if !errors.As(err, &statusErr) {
+		return false
+	}
+	if statusErr.ErrStatus.Reason != metav1.StatusReasonForbidden {
+		return false
+	}
+	if statusErr.ErrStatus.Details == nil {
+		return false
+	}
+	for _, cause := range statusErr.ErrStatus.Details.Causes {
+		if cause.Type == metav1.CauseType(utils.InfeasibleCauseNodeCapacity) {
+			return true
+		}
+	}
 	return false
 }

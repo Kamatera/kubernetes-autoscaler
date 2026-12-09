@@ -23,7 +23,6 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
-	autoscalingv1 "k8s.io/api/autoscaling/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -111,7 +110,7 @@ func TestUpdateVpaIfNeeded(t *testing.T) {
 	}
 }
 
-func TestPodMatchesVPA(t *testing.T) {
+func TestPodLabelsMatchVPA(t *testing.T) {
 	type testCase struct {
 		pod             *corev1.Pod
 		vpaWithSelector VpaWithSelector
@@ -136,50 +135,9 @@ func TestPodMatchesVPA(t *testing.T) {
 		{pod, VpaWithSelector{vpa, parseLabelSelector("app = other")}, false}}
 
 	for _, tc := range testCases {
-		actual := PodMatchesVPA(tc.pod, &tc.vpaWithSelector)
+		actual := PodLabelsMatchVPA(tc.pod.Namespace, labels.Set(tc.pod.Labels), tc.vpaWithSelector.Vpa.Namespace, tc.vpaWithSelector.Selector)
 		assert.Equal(t, tc.result, actual)
 	}
-}
-
-func TestGetControllingVPAForPod(t *testing.T) {
-	ctx := context.Background()
-
-	pod := test.Pod().WithName("test-pod").AddContainer(test.Container().WithName(containerName).WithCPURequest(resource.MustParse("1")).WithMemRequest(resource.MustParse("100M")).Get()).Get()
-	pod.Labels = map[string]string{"app": "testingApp"}
-	pod.OwnerReferences = []metav1.OwnerReference{
-		{
-			APIVersion: "apps/v1",
-			Kind:       "StatefulSet",
-			Name:       "test-sts",
-			Controller: ptr.To(true),
-		},
-	}
-
-	vpaBuilder := test.VerticalPodAutoscaler().
-		WithContainer(containerName).
-		WithTarget("2", "200M").
-		WithMinAllowed(containerName, "1", "100M").
-		WithMaxAllowed(containerName, "3", "1G")
-	vpaA := vpaBuilder.WithCreationTimestamp(time.Unix(5, 0)).Get()
-	vpaB := vpaBuilder.WithCreationTimestamp(time.Unix(10, 0)).Get()
-	nonMatchingVPA := vpaBuilder.WithCreationTimestamp(time.Unix(2, 0)).Get()
-	vpaA.Spec.TargetRef = &autoscalingv1.CrossVersionObjectReference{
-		Kind:       "StatefulSet",
-		Name:       "test-sts",
-		APIVersion: "apps/v1",
-	}
-	chosen := GetControllingVPAForPod(ctx, pod, []*VpaWithSelector{
-		{vpaB, parseLabelSelector("app = testingApp")},
-		{vpaA, parseLabelSelector("app = testingApp")},
-		{nonMatchingVPA, parseLabelSelector("app = other")},
-	}, &controllerfetcher.FakeControllerFetcher{})
-	assert.Equal(t, vpaA, chosen.Vpa)
-
-	// For some Pods (which are *not* under VPA), controllerFetcher.FindTopMostWellKnownOrScalable will return `nil`, e.g. when the Pod owner is a custom resource, which doesn't implement the /scale subresource
-	// See pkg/target/controller_fetcher/controller_fetcher_test.go:393 for testing this behavior
-	// This test case makes sure that GetControllingVPAForPod will just return `nil` in that case as well
-	chosen = GetControllingVPAForPod(ctx, pod, []*VpaWithSelector{{vpaA, parseLabelSelector("app = testingApp")}}, &controllerfetcher.NilControllerFetcher{})
-	assert.Nil(t, chosen)
 }
 
 func TestGetContainerResourcePolicy(t *testing.T) {
@@ -709,6 +667,249 @@ func TestPodHasCPUBoostInProgressAnnotation(t *testing.T) {
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			assert.Equal(t, tc.expected, PodHasCPUBoostInProgressAnnotation(tc.pod))
+		})
+	}
+}
+
+func TestGetBoostRemainingDuration(t *testing.T) {
+	makeVPAWithPodLevelBoost := func(duration int32) *vpa_types.VerticalPodAutoscaler {
+		return test.VerticalPodAutoscaler().
+			WithName("test-vpa").
+			WithNamespace("default").
+			WithContainer(containerName).
+			WithCPUStartupBoost(vpa_types.FactorStartupBoostType, new(int32(2)), nil, duration).
+			Get()
+	}
+
+	makeVPAWithContainerLevelBoost := func(container string, duration int32) *vpa_types.VerticalPodAutoscaler {
+		return test.VerticalPodAutoscaler().
+			WithName("test-vpa").
+			WithNamespace("default").
+			WithContainer(container).
+			WithContainerCPUStartupBoost(container, vpa_types.FactorStartupBoostType, new(int32(2)), nil, duration).
+			Get()
+	}
+
+	testCases := []struct {
+		name        string
+		pod         *corev1.Pod
+		vpa         *vpa_types.VerticalPodAutoscaler
+		expectZero  bool
+		expectRange [2]time.Duration // [min, max] inclusive; ignored if expectZero
+	}{
+		{
+			name: "pod not ready returns 0",
+			pod: &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Annotations: map[string]string{
+						"vpaCpuStartupBoost/container1": "true",
+					},
+				},
+				Status: corev1.PodStatus{
+					Conditions: []corev1.PodCondition{
+						{
+							Type:   corev1.PodReady,
+							Status: corev1.ConditionFalse,
+						},
+					},
+				},
+			},
+			vpa:        makeVPAWithPodLevelBoost(120),
+			expectZero: true,
+		},
+		{
+			name: "no ready condition returns 0",
+			pod: &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Annotations: map[string]string{
+						"vpaCpuStartupBoost/container1": "true",
+					},
+				},
+				Status: corev1.PodStatus{},
+			},
+			vpa:        makeVPAWithPodLevelBoost(120),
+			expectZero: true,
+		},
+		{
+			name: "boost already expired returns 0",
+			pod: &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Annotations: map[string]string{
+						"vpaCpuStartupBoost/container1": "true",
+					},
+				},
+				Status: corev1.PodStatus{
+					Conditions: []corev1.PodCondition{
+						{
+							Type:               corev1.PodReady,
+							Status:             corev1.ConditionTrue,
+							LastTransitionTime: metav1.NewTime(time.Now().Add(-5 * time.Minute)),
+						},
+					},
+				},
+			},
+			vpa:        makeVPAWithPodLevelBoost(60),
+			expectZero: true,
+		},
+		{
+			name: "no boost annotations returns 0",
+			pod: &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Annotations: map[string]string{},
+				},
+				Status: corev1.PodStatus{
+					Conditions: []corev1.PodCondition{
+						{
+							Type:               corev1.PodReady,
+							Status:             corev1.ConditionTrue,
+							LastTransitionTime: metav1.NewTime(time.Now()),
+						},
+					},
+				},
+			},
+			vpa:        makeVPAWithPodLevelBoost(120),
+			expectZero: true,
+		},
+		{
+			name: "active boost returns remaining duration",
+			pod: &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Annotations: map[string]string{
+						"vpaCpuStartupBoost/container1": "true",
+					},
+				},
+				Status: corev1.PodStatus{
+					Conditions: []corev1.PodCondition{
+						{
+							Type:               corev1.PodReady,
+							Status:             corev1.ConditionTrue,
+							LastTransitionTime: metav1.NewTime(time.Now()),
+						},
+					},
+				},
+			},
+			vpa:         makeVPAWithPodLevelBoost(120),
+			expectZero:  false,
+			expectRange: [2]time.Duration{110 * time.Second, 120 * time.Second},
+		},
+		{
+			name: "multiple containers returns shortest remaining",
+			pod: &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Annotations: map[string]string{
+						"vpaCpuStartupBoost/c1": "true",
+						"vpaCpuStartupBoost/c2": "true",
+					},
+				},
+				Status: corev1.PodStatus{
+					Conditions: []corev1.PodCondition{
+						{
+							Type:               corev1.PodReady,
+							Status:             corev1.ConditionTrue,
+							LastTransitionTime: metav1.NewTime(time.Now()),
+						},
+					},
+				},
+			},
+			vpa: func() *vpa_types.VerticalPodAutoscaler {
+				return test.VerticalPodAutoscaler().
+					WithName("test-vpa").
+					WithNamespace("default").
+					WithContainer("c1").
+					WithContainer("c2").
+					WithContainerCPUStartupBoost("c1", vpa_types.FactorStartupBoostType, ptr.To[int32](2), nil, 60).
+					WithContainerCPUStartupBoost("c2", vpa_types.FactorStartupBoostType, ptr.To[int32](2), nil, 300).
+					Get()
+			}(),
+			expectZero:  false,
+			expectRange: [2]time.Duration{50 * time.Second, 60 * time.Second},
+		},
+		{
+			name: "one expired one active returns active remaining",
+			pod: &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Annotations: map[string]string{
+						"vpaCpuStartupBoost/c1": "true",
+						"vpaCpuStartupBoost/c2": "true",
+					},
+				},
+				Status: corev1.PodStatus{
+					Conditions: []corev1.PodCondition{
+						{
+							Type:               corev1.PodReady,
+							Status:             corev1.ConditionTrue,
+							LastTransitionTime: metav1.NewTime(time.Now().Add(-90 * time.Second)),
+						},
+					},
+				},
+			},
+			vpa: func() *vpa_types.VerticalPodAutoscaler {
+				return test.VerticalPodAutoscaler().
+					WithName("test-vpa").
+					WithNamespace("default").
+					WithContainer("c1").
+					WithContainer("c2").
+					WithContainerCPUStartupBoost("c1", vpa_types.FactorStartupBoostType, ptr.To[int32](2), nil, 60).
+					WithContainerCPUStartupBoost("c2", vpa_types.FactorStartupBoostType, ptr.To[int32](2), nil, 300).
+					Get()
+			}(),
+			expectZero:  false,
+			expectRange: [2]time.Duration{200 * time.Second, 210 * time.Second},
+		},
+		{
+			name: "non-boost annotations are ignored",
+			pod: &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Annotations: map[string]string{
+						"some-other-annotation": "true",
+					},
+				},
+				Status: corev1.PodStatus{
+					Conditions: []corev1.PodCondition{
+						{
+							Type:               corev1.PodReady,
+							Status:             corev1.ConditionTrue,
+							LastTransitionTime: metav1.NewTime(time.Now()),
+						},
+					},
+				},
+			},
+			vpa:        makeVPAWithPodLevelBoost(120),
+			expectZero: true,
+		},
+		{
+			name: "container-level boost duration overrides pod-level",
+			pod: &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Annotations: map[string]string{
+						"vpaCpuStartupBoost/container1": "true",
+					},
+				},
+				Status: corev1.PodStatus{
+					Conditions: []corev1.PodCondition{
+						{
+							Type:               corev1.PodReady,
+							Status:             corev1.ConditionTrue,
+							LastTransitionTime: metav1.NewTime(time.Now()),
+						},
+					},
+				},
+			},
+			vpa:         makeVPAWithContainerLevelBoost(containerName, 200),
+			expectZero:  false,
+			expectRange: [2]time.Duration{190 * time.Second, 200 * time.Second},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			result := GetBoostRemainingDuration(tc.pod, tc.vpa)
+			if tc.expectZero {
+				assert.Equal(t, time.Duration(0), result)
+			} else {
+				assert.GreaterOrEqual(t, result, tc.expectRange[0], "remaining duration should be >= lower bound")
+				assert.LessOrEqual(t, result, tc.expectRange[1], "remaining duration should be <= upper bound")
+			}
 		})
 	}
 }

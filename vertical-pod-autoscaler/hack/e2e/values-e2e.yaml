@@ -19,11 +19,9 @@ admissionController:
     enabled: false
   # Use application-managed webhook for e2e testing (cert rotation test requires this)
   registerWebhook: true
-  certGen:
-    enabled: false
-  # Enable certificate reload for e2e rotation test
-  extraArgs:
-    - --reload-cert
+  tls:
+    create: false
+  logLevel: 6
   # Mount certificates with legacy key names (matching gencerts.sh format)
   volumes:
     - name: tls-certs
@@ -42,6 +40,7 @@ recommender:
     enabled: false
   leaderElection:
     enabled: false
+  logLevel: 6
 
 updater:
   enabled: false
@@ -51,3 +50,4 @@ updater:
     enabled: false
   leaderElection:
     enabled: false
+  logLevel: 6

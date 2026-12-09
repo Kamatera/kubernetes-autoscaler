@@ -17,8 +17,10 @@ limitations under the License.
 package model
 
 import (
+	"cmp"
+	"iter"
 	"maps"
-	"sort"
+	"slices"
 	"sync"
 	"time"
 
@@ -68,8 +70,8 @@ func (conditionsMap *vpaConditionsMap) AsList() []vpa_types.VerticalPodAutoscale
 	}
 
 	// Sort conditions by type to avoid elements floating on the list
-	sort.Slice(conditions, func(i, j int) bool {
-		return conditions[i].Type < conditions[j].Type
+	slices.SortFunc(conditions, func(a, b vpa_types.VerticalPodAutoscalerCondition) int {
+		return cmp.Compare(a.Type, b.Type)
 	})
 
 	return conditions
@@ -298,6 +300,11 @@ func (vpa *Vpa) DeleteAggregation(aggregationKey AggregateStateKey) {
 	}
 	state.MarkNotAutoscaled()
 	delete(vpa.aggregateContainerStates, aggregationKey)
+}
+
+// AggregationKeys returns the keys of all aggregations that contribute to the VPA.
+func (vpa *Vpa) AggregationKeys() iter.Seq[AggregateStateKey] {
+	return maps.Keys(vpa.aggregateContainerStates)
 }
 
 // MergeCheckpointedState adds checkpointed VPA aggregations to the given aggregateStateMap.

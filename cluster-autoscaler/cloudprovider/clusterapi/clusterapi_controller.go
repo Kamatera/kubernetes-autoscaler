@@ -17,12 +17,15 @@ limitations under the License.
 package clusterapi
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path"
 	"strings"
 	"sync"
+	"time"
 
+	authv1 "k8s.io/api/authorization/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -39,7 +42,7 @@ import (
 	"k8s.io/client-go/tools/cache"
 	klog "k8s.io/klog/v2"
 
-	"k8s.io/autoscaler/cluster-autoscaler/cloudprovider"
+	"sigs.k8s.io/cluster-autoscaler/pkg/cloudprovider"
 )
 
 const (
@@ -66,7 +69,27 @@ const (
 	autoDiscovererTypeClusterAPI  = "clusterapi"
 	autoDiscovererClusterNameKey  = "clusterName"
 	autoDiscovererNamespaceKey    = "namespace"
+
+	machinePhaseFailed       = "Failed"
+	kindVersionCacheTTL      = time.Minute
+	infraAccessCacheTTL      = time.Minute
+	infraAccessReviewTimeout = 30 * time.Second
 )
+
+type kindVersionCacheEntry struct {
+	version  string
+	cachedAt time.Time
+}
+
+type infraAccessCacheKey struct {
+	resource  schema.GroupVersionResource
+	namespace string
+}
+
+type infraAccessCacheEntry struct {
+	allowed  bool
+	cachedAt time.Time
+}
 
 // machineController watches for Nodes, Machines, MachinePools, MachineSets, and
 // MachineDeployments as they are added, updated and deleted on the
@@ -81,8 +104,11 @@ type machineController struct {
 	machinePoolInformer         informers.GenericInformer
 	nodeInformer                cache.SharedIndexInformer
 	managementClient            dynamic.Interface
+	managementClientset         kubeclient.Interface
 	managementScaleClient       scale.ScalesGetter
 	managementDiscoveryClient   discovery.DiscoveryInterface
+	kindVersionCache            sync.Map
+	infraAccessCache            sync.Map
 	machineSetResource          schema.GroupVersionResource
 	machineResource             schema.GroupVersionResource
 	machinePoolResource         schema.GroupVersionResource
@@ -442,6 +468,7 @@ func getCAPIVersion() string {
 // the cluster.
 func newMachineController(
 	managementClient dynamic.Interface,
+	managementClientset kubeclient.Interface,
 	workloadClient kubeclient.Interface,
 	managementDiscoveryClient discovery.DiscoveryInterface,
 	managementScaleClient scale.ScalesGetter,
@@ -561,6 +588,7 @@ func newMachineController(
 		machinePoolInformer:         machinePoolInformer,
 		nodeInformer:                nodeInformer,
 		managementClient:            managementClient,
+		managementClientset:         managementClientset,
 		managementScaleClient:       managementScaleClient,
 		managementDiscoveryClient:   managementDiscoveryClient,
 		machineSetResource:          gvrMachineSet,
@@ -609,6 +637,36 @@ func getAPIGroupPreferredVersion(client discovery.DiscoveryInterface, APIGroup s
 	}
 
 	return "", fmt.Errorf("failed to find API group %q", APIGroup)
+}
+
+// kindPreferredVersion resolves the preferred version for kind in apiGroup,
+// caching successful results for kindVersionCacheTTL. The autoscaler main
+// loop rebuilds scalable resource wrappers on every iteration, so an uncached
+// lookup issues live discovery calls per node group per loop, which can
+// exhaust the discovery client's rate limits on large clusters. Failures are
+// not cached: a lookup for a group that appears later, for example a provider
+// installed after startup, retries on the next loop.
+func (c *machineController) kindPreferredVersion(apiGroup, kind string) (string, error) {
+	key := schema.GroupKind{Group: apiGroup, Kind: kind}
+
+	if cached, ok := c.kindVersionCache.Load(key); ok {
+		entry := cached.(kindVersionCacheEntry)
+		if time.Since(entry.cachedAt) < kindVersionCacheTTL {
+			return entry.version, nil
+		}
+		c.kindVersionCache.Delete(key)
+	}
+
+	version, err := getKindPreferredVersion(c.managementDiscoveryClient, apiGroup, kind)
+	if err != nil {
+		return "", err
+	}
+
+	c.kindVersionCache.Store(key, kindVersionCacheEntry{
+		version:  version,
+		cachedAt: time.Now(),
+	})
+	return version, nil
 }
 
 // getKindPreferredVersion returns the first version in apiGroup that serves the given Kind.
@@ -685,14 +743,24 @@ func (c *machineController) findScalableResourceProviderIDs(scalableResource *un
 		}
 
 		if found {
-			// Provide a normalized ID to allow the autoscaler to track machines that will never
-			// become nodes and mark the nodegroup unhealthy after maxNodeProvisionTime.
-			// Fake ID needs to be recognised later and converted into a machine key.
-			// Use an underscore as a separator between namespace and name as it is not a
-			// valid character within a namespace name.
-			klog.V(4).Infof("Status.FailureMessage of machine %q is %q", machine.GetName(), failureMessage)
-			providerIDs = append(providerIDs, createFailedMachineNormalizedProviderID(machine.GetNamespace(), machine.GetName()))
-			continue
+			machinePhase, found, err := unstructured.NestedString(machine.UnstructuredContent(), "status", "phase")
+			if err != nil {
+				return nil, err
+			}
+
+			if found && machinePhase == machinePhaseFailed {
+				// Provide a normalized ID to allow the autoscaler to track machines that will never
+				// become nodes and mark the nodegroup unhealthy after maxNodeProvisionTime.
+				// Fake ID needs to be recognised later and converted into a machine key.
+				// Use an underscore as a separator between namespace and name as it is not a
+				// valid character within a namespace name.
+
+				// TODO(LucasAndFlores): once we moved to the version 1.15, we should exclude the check for failed machine (lines 684-708), since this state was deprecated.
+				// Ref: https://cluster-api.sigs.k8s.io/developer/providers/migrations/v1.10-to-v1.11#deprecations
+				klog.V(4).Infof("Status.FailureMessage of machine %q is %q", machine.GetName(), failureMessage)
+				providerIDs = append(providerIDs, createFailedMachineNormalizedProviderID(machine.GetNamespace(), machine.GetName()))
+				continue
+			}
 		}
 
 		// Deleting Machines
@@ -799,12 +867,12 @@ func (c *machineController) nodeGroups() ([]cloudprovider.NodeGroup, error) {
 			if isScalableResourceAndPaused(*r) {
 				// if the resource is paused from reconciling by cluster api controllers, we don't want to include it
 				// as an active node group.
-				klog.V(4).Infof("discovered a paused node group: %s", ng.Debug())
+				klog.V(4).Infof("discovered a paused node group: %s", ng.Debug(context.TODO()))
 				continue
 			}
 
 			nodegroups = append(nodegroups, ng)
-			klog.V(4).Infof("discovered node group: %s", ng.Debug())
+			klog.V(4).Infof("discovered node group: %s", ng.Debug(context.TODO()))
 		}
 	}
 	return nodegroups, nil
@@ -1010,8 +1078,71 @@ func (c *machineController) allowedByAutoDiscoverySpecs(r *unstructured.Unstruct
 	return false
 }
 
+// allowedAccessToInfrastructureResource checks whether the management client has
+// RBAC permissions to list and watch the given infrastructure resource in the
+// namespace scope used by managementInformerFactory, caching allowed and denied
+// decisions for infraAccessCacheTTL so repeated wrapper rebuilds across node
+// groups do not issue redundant SelfSubjectAccessReview calls.
+func (c *machineController) allowedAccessToInfrastructureResource(resource schema.GroupVersionResource) (bool, error) {
+	watchNamespace := namespaceToWatch(c.autoDiscoverySpecs)
+	key := infraAccessCacheKey{
+		resource:  resource,
+		namespace: watchNamespace,
+	}
+
+	if cached, ok := c.infraAccessCache.Load(key); ok {
+		entry := cached.(infraAccessCacheEntry)
+		if time.Since(entry.cachedAt) < infraAccessCacheTTL {
+			return entry.allowed, nil
+		}
+		c.infraAccessCache.Delete(key)
+	}
+
+	for _, verb := range []string{"list", "watch"} {
+		sar := &authv1.SelfSubjectAccessReview{
+			Spec: authv1.SelfSubjectAccessReviewSpec{
+				ResourceAttributes: &authv1.ResourceAttributes{
+					Namespace: watchNamespace,
+					Verb:      verb,
+					Group:     resource.Group,
+					Version:   resource.Version,
+					Resource:  resource.Resource,
+				},
+			},
+		}
+		ctx, cancel := context.WithTimeout(context.TODO(), infraAccessReviewTimeout)
+		resp, err := c.managementClientset.AuthorizationV1().
+			SelfSubjectAccessReviews().
+			Create(ctx, sar, metav1.CreateOptions{})
+		cancel()
+		if err != nil {
+			klog.Warningf("Unable to validate infrastructure reference authorization for resource %q (verb %q) in namespace %q: %v", resource, verb, watchNamespace, err)
+			return false, err
+		}
+		if !resp.Status.Allowed {
+			klog.Warningf("Access to infrastructure resource %q (verb %q) in namespace %q is not allowed", resource, verb, watchNamespace)
+			c.infraAccessCache.Store(key, infraAccessCacheEntry{
+				allowed:  false,
+				cachedAt: time.Now(),
+			})
+			return false, nil
+		}
+	}
+
+	c.infraAccessCache.Store(key, infraAccessCacheEntry{
+		allowed:  true,
+		cachedAt: time.Now(),
+	})
+	return true, nil
+}
+
 // Get an infrastructure machine template given its GVR, name, and namespace.
 func (c *machineController) getInfrastructureResource(resource schema.GroupVersionResource, name string, namespace string) (*unstructured.Unstructured, error) {
+	allowed, err := c.allowedAccessToInfrastructureResource(resource)
+	if err != nil || !allowed {
+		return nil, err
+	}
+
 	// get an informer for this type, this will create the informer if it does not exist
 	informer := c.managementInformerFactory.ForResource(resource)
 	// since this may be a new informer, we need to restart the informer factory

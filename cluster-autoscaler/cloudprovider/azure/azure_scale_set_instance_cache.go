@@ -22,11 +22,11 @@ import (
 	"sync"
 	"time"
 
-	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/compute/armcompute/v6"
+	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/compute/armcompute/v7"
 
-	"k8s.io/autoscaler/cluster-autoscaler/cloudprovider"
 	"k8s.io/klog/v2"
 	"k8s.io/utils/ptr"
+	"sigs.k8s.io/cluster-autoscaler/pkg/cloudprovider"
 )
 
 /*
@@ -249,6 +249,15 @@ func (scaleSet *ScaleSet) instanceStatusFromVM(vm *armcompute.VirtualMachineScal
 					ErrorClass:   cloudprovider.OutOfResourcesErrorClass,
 					ErrorCode:    "provisioning-state-failed",
 					ErrorMessage: "Azure failed to provision a node for this node group",
+				}
+				if vm.Properties.InstanceView != nil {
+					reason, message := failedProvisioningReason(vm.Properties.InstanceView.Statuses)
+					if reason != "" {
+						status.ErrorInfo.ErrorCode = reason
+					}
+					if message != "" {
+						status.ErrorInfo.ErrorMessage = message
+					}
 				}
 			} else {
 				status.State = cloudprovider.InstanceRunning

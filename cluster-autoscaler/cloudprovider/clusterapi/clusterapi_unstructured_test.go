@@ -23,13 +23,23 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	authv1 "k8s.io/api/authorization/v1"
 	v1 "k8s.io/api/core/v1"
 	resourceapi "k8s.io/api/resource/v1"
 	storagev1 "k8s.io/api/storage/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	utilfeature "k8s.io/apiserver/pkg/util/feature"
+	clientgotesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/cache"
+	"k8s.io/dynamic-resource-allocation/cel"
+	"k8s.io/dynamic-resource-allocation/structured"
+	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/dynamicresources"
+	plfeature "k8s.io/kubernetes/pkg/scheduler/framework/plugins/feature"
 	"k8s.io/utils/ptr"
 )
 
@@ -144,6 +154,69 @@ func TestSetSize(t *testing.T) {
 			WithAnnotations(annotations).
 			Build()
 		test(t, testConfig)
+	})
+
+	// Simulates the scenario where a user lowers the maxSize annotation
+	// below the current replica count. SetSize must allow decreasing
+	// replicas even though the target is still above maxSize.
+	scaleDownAboveMaxTest := func(t *testing.T, testConfig *TestConfig) {
+		controller := NewTestMachineController(t)
+		defer controller.Stop()
+		controller.AddTestConfigs(testConfig)
+
+		testResource := testConfig.machineSet
+		if testConfig.machineDeployment != nil {
+			testResource = testConfig.machineDeployment
+		}
+
+		sr, err := newUnstructuredScalableResource(controller.machineController, testResource)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Lower maxSize below current replicas
+		sr.maxSize = 2
+
+		// Scale down by 1: desired (3) is still above maxSize (2) but
+		// below current (4), so this must succeed.
+		err = sr.SetSize(3)
+		if err != nil {
+			t.Fatalf("expected SetSize to succeed when scaling down toward maxSize, got: %v", err)
+		}
+
+		// Scale down to maxSize must also succeed.
+		err = sr.SetSize(2)
+		if err != nil {
+			t.Fatalf("expected SetSize to succeed when scaling down to maxSize, got: %v", err)
+		}
+
+		// Scale up above maxSize must still fail.
+		err = sr.SetSize(3)
+		if err == nil {
+			t.Fatal("expected SetSize to fail when scaling up above maxSize")
+		}
+	}
+
+	scaleDownAboveMaxAnnotations := map[string]string{
+		nodeGroupMinSizeAnnotationKey: "0",
+		nodeGroupMaxSizeAnnotationKey: "10",
+	}
+	t.Run("ScaleDownWhenAboveMax/MachineSet", func(t *testing.T) {
+		testConfig := NewTestConfigBuilder().
+			ForMachineSet().
+			WithNodeCount(4).
+			WithAnnotations(scaleDownAboveMaxAnnotations).
+			Build()
+		scaleDownAboveMaxTest(t, testConfig)
+	})
+
+	t.Run("ScaleDownWhenAboveMax/MachineDeployment", func(t *testing.T) {
+		testConfig := NewTestConfigBuilder().
+			ForMachineDeployment().
+			WithNodeCount(4).
+			WithAnnotations(scaleDownAboveMaxAnnotations).
+			Build()
+		scaleDownAboveMaxTest(t, testConfig)
 	})
 }
 
@@ -348,7 +421,8 @@ func TestAnnotations(t *testing.T) {
 			Driver:   draDriver,
 			NodeName: &testNodeName,
 			Pool: resourceapi.ResourcePool{
-				Name: testNodeName,
+				Name:               testNodeName,
+				ResourceSliceCount: 1,
 			},
 			Devices: []resourceapi.Device{
 				{
@@ -448,6 +522,120 @@ func TestAnnotations(t *testing.T) {
 			Build()
 		test(t, testConfig, testConfig.machineDeployment)
 	})
+}
+
+// fakeDeviceClassLister is the minimal structured.DeviceClassLister needed to
+// drive the DRA allocator in TestInstanceResourceSlicesAreAllocatable.
+type fakeDeviceClassLister struct {
+	classes []*resourceapi.DeviceClass
+}
+
+func (f fakeDeviceClassLister) List() ([]*resourceapi.DeviceClass, error) {
+	return f.classes, nil
+}
+
+func (f fakeDeviceClassLister) Get(className string) (*resourceapi.DeviceClass, error) {
+	for _, class := range f.classes {
+		if class.Name == className {
+			return class, nil
+		}
+	}
+	return nil, fmt.Errorf("device class %q not found", className)
+}
+
+// TODO: Move this allocator validation to a shared test helper or centralized
+// template validation once one exists, rather than duplicating it across providers.
+// See #7799.
+// TestInstanceResourceSlicesAreAllocatable is a regression test for #10199.
+// It feeds the ResourceSlice(s) returned by InstanceResourceSlices into the
+// real DRA structured allocator (k8s.io/dynamic-resource-allocation/structured)
+// and asserts that a matching claim can actually be allocated from them.
+//
+// Before the #10199 fix, ResourceSliceCount was left at its zero value, so the
+// allocator always treated the synthetic pool as incomplete and refused to
+// allocate from it, no matter how many devices it advertised. Asserting
+// ResourceSliceCount == 1 alone does not catch that: this test additionally
+// exercises the same allocator logic the scheduler relies on.
+func TestInstanceResourceSlicesAreAllocatable(t *testing.T) {
+	testNodeName := "test-node"
+	draDriver := "test-driver"
+	deviceClassName := "test-class"
+
+	annotations := map[string]string{
+		gpuCountKey:  "1",
+		draDriverKey: draDriver,
+	}
+
+	controller := NewTestMachineController(t)
+	defer controller.Stop()
+	testConfig := NewTestConfigBuilder().
+		ForMachineSet().
+		WithNodeCount(1).
+		WithAnnotations(annotations).
+		Build()
+	controller.AddTestConfigs(testConfig)
+
+	sr, err := newUnstructuredScalableResource(controller.machineController, testConfig.machineSet)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	slices, err := sr.InstanceResourceSlices(testNodeName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(slices) != 1 {
+		t.Fatalf("expected exactly one generated ResourceSlice, got %d", len(slices))
+	}
+
+	node := &v1.Node{ObjectMeta: metav1.ObjectMeta{Name: testNodeName}}
+	class := &resourceapi.DeviceClass{ObjectMeta: metav1.ObjectMeta{Name: deviceClassName}}
+	claim := &resourceapi.ResourceClaim{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-claim", Namespace: "default", UID: "test-claim-uid"},
+		Spec: resourceapi.ResourceClaimSpec{
+			Devices: resourceapi.DeviceClaim{
+				Requests: []resourceapi.DeviceRequest{
+					{
+						Name: "gpu",
+						Exactly: &resourceapi.ExactDeviceRequest{
+							DeviceClassName: deviceClassName,
+							AllocationMode:  resourceapi.DeviceAllocationModeExactCount,
+							Count:           1,
+						},
+					},
+				},
+			},
+		},
+	}
+
+	features := dynamicresources.AllocatorFeatures(
+		plfeature.NewSchedulerFeaturesFromGates(utilfeature.DefaultFeatureGate),
+	)
+
+	allocator, err := structured.NewAllocator(
+		context.Background(),
+		features,
+		structured.AllocatedState{},
+		fakeDeviceClassLister{classes: []*resourceapi.DeviceClass{class}},
+		slices,
+		cel.NewCache(1, cel.Features{}),
+	)
+	if err != nil {
+		t.Fatalf("failed to construct DRA allocator: %v", err)
+	}
+
+	results, err := allocator.Allocate(context.Background(), node, []*resourceapi.ResourceClaim{claim})
+	if err != nil {
+		t.Fatalf("DRA allocator returned an unexpected error: %v", err)
+	}
+
+	// A nil/empty result means the allocator could not satisfy the claim. That is
+	// exactly what happens when the synthetic ResourcePool advertises the wrong
+	// ResourceSliceCount: the allocator treats the pool as incomplete and refuses
+	// to allocate from it, regardless of how many matching devices it contains.
+	if len(results) == 0 {
+		t.Fatal("DRA allocator could not allocate a device from the ClusterAPI-generated ResourceSlice; the synthetic pool is being treated as incomplete (regression of #10199)")
+	}
 }
 
 func TestCanScaleFromZero(t *testing.T) {
@@ -895,6 +1083,350 @@ func TestParseCSIDriverAnnotation(t *testing.T) {
 						}
 					}
 				}
+			}
+		})
+	}
+}
+
+// The autoscaler main loop rebuilds scalable resource wrappers on every
+// iteration, so kind version discovery must be cached at the controller
+// level. Uncached, each rebuild issues live ServerGroups() and
+// ServerResourcesForGroupVersion() calls per node group, which exceeds the
+// discovery client's rate limits on large clusters and stalls the loop.
+func TestReadInfrastructureReferenceResourceCachesDiscovery(t *testing.T) {
+	mdTestConfig := NewTestConfigBuilder().
+		ForMachineDeployment().
+		WithNodeCount(1).
+		WithCapacity(map[string]string{cpuStatusKey: "1", memoryStatusKey: "4G"}).
+		Build()
+	controller := NewTestMachineController(t)
+	defer controller.Stop()
+	if err := controller.AddTestConfigs(mdTestConfig); err != nil {
+		t.Fatal(err)
+	}
+
+	discoveryCallsBefore := len(controller.discoveryClient.Actions())
+
+	// Simulate two loop iterations: two wrappers over the same MachineDeployment.
+	for i := 0; i < 2; i++ {
+		sr, err := newUnstructuredScalableResource(controller.machineController, mdTestConfig.machineDeployment)
+		if err != nil {
+			t.Fatal(err)
+		}
+		infra, err := sr.readInfrastructureReferenceResource()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if infra == nil {
+			t.Fatal("expected infrastructure reference resource to be resolved")
+		}
+	}
+
+	// One resolution round is 1 ServerGroups + 1 ServerResourcesForGroupVersion
+	// action. The second wrapper must hit the controller cache.
+	discoveryCalls := len(controller.discoveryClient.Actions()) - discoveryCallsBefore
+	t.Logf("discovery actions issued: %d", discoveryCalls)
+	if discoveryCalls != 2 {
+		t.Errorf("expected exactly one discovery round (2 actions) across wrapper rebuilds, got %d actions", discoveryCalls)
+	}
+
+	// Once the TTL expires, the next resolution must re-query discovery and
+	// refresh the cache entry.
+	controller.machineController.kindVersionCache.Range(func(key, value any) bool {
+		entry := value.(kindVersionCacheEntry)
+		entry.cachedAt = time.Now().Add(-2 * kindVersionCacheTTL)
+		controller.machineController.kindVersionCache.Store(key, entry)
+		return true
+	})
+
+	sr, err := newUnstructuredScalableResource(controller.machineController, mdTestConfig.machineDeployment)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sr.readInfrastructureReferenceResource(); err != nil {
+		t.Fatal(err)
+	}
+
+	discoveryCalls = len(controller.discoveryClient.Actions()) - discoveryCallsBefore
+	if discoveryCalls != 4 {
+		t.Errorf("expected rediscovery after TTL expiration (4 actions total), got %d actions", discoveryCalls)
+	}
+
+	// Confirm the refreshed cache entry serves subsequent lookups within TTL.
+	sr, err = newUnstructuredScalableResource(controller.machineController, mdTestConfig.machineDeployment)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sr.readInfrastructureReferenceResource(); err != nil {
+		t.Fatal(err)
+	}
+
+	discoveryCalls = len(controller.discoveryClient.Actions()) - discoveryCallsBefore
+	if discoveryCalls != 4 {
+		t.Errorf("expected refreshed cache entry to be reused within TTL (4 actions total), got %d actions", discoveryCalls)
+	}
+}
+
+// TestReadInfrastructureReferenceResourceScalesWithoutExtraDiscovery reproduces
+// the incident shape: many node groups whose scalable resource wrappers are
+// rebuilt on every main loop iteration. Without caching, each wrapper rebuild
+// issues a full discovery round, which exhausts the discovery client's rate
+// limits on large clusters.
+func TestReadInfrastructureReferenceResourceScalesWithoutExtraDiscovery(t *testing.T) {
+	const nodeGroups = 50
+	const loopIterations = 2
+
+	mdTestConfigs := NewTestConfigBuilder().
+		ForMachineDeployment().
+		WithNodeCount(0).
+		WithCapacity(map[string]string{cpuStatusKey: "1", memoryStatusKey: "4G"}).
+		BuildMultiple(nodeGroups)
+	controller := NewTestMachineController(t)
+	defer controller.Stop()
+	if err := controller.AddTestConfigs(mdTestConfigs...); err != nil {
+		t.Fatal(err)
+	}
+
+	discoveryCallsBefore := len(controller.discoveryClient.Actions())
+
+	for iter := 0; iter < loopIterations; iter++ {
+		for _, config := range mdTestConfigs {
+			sr, err := newUnstructuredScalableResource(controller.machineController, config.machineDeployment)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := sr.readInfrastructureReferenceResource(); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	// All node groups share one (apiGroup, kind) pair, so the whole run must
+	// cost a single discovery round: 1 ServerGroups + 1
+	// ServerResourcesForGroupVersion action.
+	discoveryCalls := len(controller.discoveryClient.Actions()) - discoveryCallsBefore
+	t.Logf("discovery actions issued for %d node groups across %d loop iterations: %d", nodeGroups, loopIterations, discoveryCalls)
+	if discoveryCalls != 2 {
+		t.Errorf("expected exactly one discovery round (2 actions) for %d node groups across %d loop iterations, got %d actions",
+			nodeGroups, loopIterations, discoveryCalls)
+	}
+}
+
+// TestCanScaleFromZeroWithoutInfrastructureAccess verifies that CanScaleFromZero
+// and InstanceCapacity do not block in WaitForCacheSync when the autoscaler
+// lacks RBAC permissions to list or watch infrastructure machine templates.
+func TestCanScaleFromZeroWithoutInfrastructureAccess(t *testing.T) {
+	testCases := []struct {
+		name               string
+		annotations        map[string]string
+		deniedVerb         string
+		namespaceOnlyGrant bool
+		sarErr             error
+		canScale           bool
+	}{
+		{
+			name: "with CPU and memory annotations can scale from zero when list access is denied",
+			annotations: map[string]string{
+				cpuKey:    "2",
+				memoryKey: "4Gi",
+			},
+			deniedVerb: "list",
+			canScale:   true,
+		},
+		{
+			name: "with CPU and memory annotations can scale from zero when watch access is denied",
+			annotations: map[string]string{
+				cpuKey:    "2",
+				memoryKey: "4Gi",
+			},
+			deniedVerb: "watch",
+			canScale:   true,
+		},
+		{
+			name: "with CPU and memory annotations can scale from zero when only namespace-scoped access is granted but informer watches all namespaces",
+			annotations: map[string]string{
+				cpuKey:    "2",
+				memoryKey: "4Gi",
+			},
+			namespaceOnlyGrant: true,
+			canScale:           true,
+		},
+		{
+			name: "with CPU and memory annotations can scale from zero when SelfSubjectAccessReview errors",
+			annotations: map[string]string{
+				cpuKey:    "2",
+				memoryKey: "4Gi",
+			},
+			sarErr:   fmt.Errorf("sar request failed"),
+			canScale: true,
+		},
+		{
+			name:        "without capacity annotations cannot scale from zero and does not block when list access is denied",
+			annotations: map[string]string{},
+			deniedVerb:  "list",
+			canScale:    false,
+		},
+	}
+
+	for _, tc := range testCases {
+		for _, scalableType := range []string{"MachineSet", "MachineDeployment"} {
+			t.Run(fmt.Sprintf("%s %s", scalableType, tc.name), func(t *testing.T) {
+				builder := NewTestConfigBuilder()
+				if scalableType == "MachineSet" {
+					builder = builder.ForMachineSet()
+				} else {
+					builder = builder.ForMachineDeployment()
+				}
+				testConfig := builder.
+					WithNodeCount(0).
+					WithAnnotations(tc.annotations).
+					WithCapacity(map[string]string{cpuStatusKey: "4", memoryStatusKey: "8Gi"}).
+					Build()
+
+				controller := NewTestMachineController(t)
+				defer controller.Stop()
+				if err := controller.AddTestConfigs(testConfig); err != nil {
+					t.Fatal(err)
+				}
+
+				// Simulate RBAC Forbidden on machinetemplates so starting an informer would block WaitForCacheSync forever.
+				controller.dynamicClientset.PrependReactor("list", "machinetemplates", func(action clientgotesting.Action) (bool, runtime.Object, error) {
+					return true, nil, apierrors.NewForbidden(
+						schema.GroupResource{Group: "infrastructure.cluster.x-k8s.io", Resource: "machinetemplates"},
+						"",
+						fmt.Errorf("machinetemplates is forbidden"),
+					)
+				})
+				controller.managementClientset.PrependReactor("create", "selfsubjectaccessreviews", func(action clientgotesting.Action) (bool, runtime.Object, error) {
+					if tc.sarErr != nil {
+						return true, nil, tc.sarErr
+					}
+					createAction, ok := action.(clientgotesting.CreateAction)
+					if !ok {
+						return false, nil, nil
+					}
+					sar, ok := createAction.GetObject().(*authv1.SelfSubjectAccessReview)
+					if !ok {
+						return false, nil, nil
+					}
+					sar = sar.DeepCopy()
+					if tc.namespaceOnlyGrant {
+						sar.Status.Allowed = sar.Spec.ResourceAttributes.Namespace != metav1.NamespaceAll
+					} else {
+						sar.Status.Allowed = sar.Spec.ResourceAttributes.Verb != tc.deniedVerb
+					}
+					return true, sar, nil
+				})
+
+				testResource := testConfig.machineSet
+				if scalableType == "MachineDeployment" {
+					testResource = testConfig.machineDeployment
+				}
+
+				sr, err := newUnstructuredScalableResource(controller.machineController, testResource)
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				canScale := sr.CanScaleFromZero()
+				if canScale != tc.canScale {
+					t.Errorf("expected CanScaleFromZero=%v, got %v", tc.canScale, canScale)
+				}
+				if tc.canScale {
+					capacity, err := sr.InstanceCapacity()
+					if err != nil {
+						t.Fatalf("unexpected error getting InstanceCapacity: %v", err)
+					}
+					expectedCPU := resource.MustParse("2")
+					expectedMem := resource.MustParse("4Gi")
+					if gotCPU := capacity[v1.ResourceCPU]; expectedCPU.Cmp(gotCPU) != 0 {
+						t.Errorf("expected CPU capacity %v from annotations, got %v", expectedCPU, gotCPU)
+					}
+					if gotMem := capacity[v1.ResourceMemory]; expectedMem.Cmp(gotMem) != 0 {
+						t.Errorf("expected memory capacity %v from annotations, got %v", expectedMem, gotMem)
+					}
+				}
+				if sysInfo := sr.InstanceSystemInfo(); sysInfo != nil {
+					t.Errorf("expected nil InstanceSystemInfo when infrastructure access is denied, got %+v", sysInfo)
+				}
+			})
+		}
+	}
+}
+
+// TestReadInfrastructureReferenceResourceCachesAccessReview verifies that both
+// allowed and denied SelfSubjectAccessReview decisions are cached across node
+// groups and wrapper rebuilds within infraAccessCacheTTL, and refreshed once
+// the TTL expires.
+func TestReadInfrastructureReferenceResourceCachesAccessReview(t *testing.T) {
+	for _, allowed := range []bool{true, false} {
+		t.Run(fmt.Sprintf("allowed=%v", allowed), func(t *testing.T) {
+			mdTestConfigs := NewTestConfigBuilder().
+				ForMachineDeployment().
+				WithNodeCount(0).
+				WithAnnotations(map[string]string{cpuKey: "2", memoryKey: "4Gi"}).
+				WithCapacity(map[string]string{cpuStatusKey: "4", memoryStatusKey: "8Gi"}).
+				BuildMultiple(5)
+
+			controller := NewTestMachineController(t)
+			defer controller.Stop()
+			if err := controller.AddTestConfigs(mdTestConfigs...); err != nil {
+				t.Fatal(err)
+			}
+
+			var sarCalls int
+			controller.managementClientset.PrependReactor("create", "selfsubjectaccessreviews", func(action clientgotesting.Action) (bool, runtime.Object, error) {
+				sarCalls++
+				createAction, ok := action.(clientgotesting.CreateAction)
+				if !ok {
+					return false, nil, nil
+				}
+				sar, ok := createAction.GetObject().(*authv1.SelfSubjectAccessReview)
+				if !ok {
+					return false, nil, nil
+				}
+				sar = sar.DeepCopy()
+				sar.Status.Allowed = allowed
+				return true, sar, nil
+			})
+
+			for iter := 0; iter < 2; iter++ {
+				for _, cfg := range mdTestConfigs {
+					sr, err := newUnstructuredScalableResource(controller.machineController, cfg.machineDeployment)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if !sr.CanScaleFromZero() {
+						t.Fatal("expected node group to scale from zero")
+					}
+				}
+			}
+
+			expectedPerRound := 1
+			if allowed {
+				expectedPerRound = 2 // "list" and "watch"
+			}
+			if sarCalls != expectedPerRound {
+				t.Fatalf("expected %d SelfSubjectAccessReview calls across 5 node groups and 2 iterations, got %d", expectedPerRound, sarCalls)
+			}
+
+			// Expire the cache entry and verify the next lookup refreshes it.
+			controller.machineController.infraAccessCache.Range(func(key, value any) bool {
+				entry := value.(infraAccessCacheEntry)
+				entry.cachedAt = time.Now().Add(-2 * infraAccessCacheTTL)
+				controller.machineController.infraAccessCache.Store(key, entry)
+				return true
+			})
+
+			sr, err := newUnstructuredScalableResource(controller.machineController, mdTestConfigs[0].machineDeployment)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !sr.CanScaleFromZero() {
+				t.Fatal("expected node group to scale from zero after cache refresh")
+			}
+			if sarCalls != 2*expectedPerRound {
+				t.Fatalf("expected %d SelfSubjectAccessReview calls after TTL expiration, got %d", 2*expectedPerRound, sarCalls)
 			}
 		})
 	}

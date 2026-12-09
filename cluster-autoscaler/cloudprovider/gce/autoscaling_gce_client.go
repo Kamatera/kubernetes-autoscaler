@@ -22,15 +22,16 @@ import (
 	"net/http"
 	"path"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
 	"google.golang.org/api/googleapi"
 	"google.golang.org/api/option"
 	"k8s.io/apimachinery/pkg/util/rand"
-	"k8s.io/autoscaler/cluster-autoscaler/cloudprovider"
-	"k8s.io/autoscaler/cluster-autoscaler/utils/errors"
-	"k8s.io/autoscaler/cluster-autoscaler/utils/klogx"
+	"sigs.k8s.io/cluster-autoscaler/pkg/cloudprovider"
+	"sigs.k8s.io/cluster-autoscaler/pkg/utils/errors"
+	"sigs.k8s.io/cluster-autoscaler/pkg/utils/klogx"
 
 	gce "google.golang.org/api/compute/v1"
 	klog "k8s.io/klog/v2"
@@ -46,6 +47,15 @@ const (
 	// ErrorCodeResourcePoolExhausted is an error code used in InstanceErrorInfo if requested resources
 	// cannot be provisioned by cloud provider.
 	ErrorCodeResourcePoolExhausted = "RESOURCE_POOL_EXHAUSTED"
+
+	// ErrorCodeConfigurationAvailability is an error code used in InstanceErrorInfo if the requested
+	// machine type and configuration combination is not supported in the zone.
+	ErrorCodeConfigurationAvailability = "CONFIGURATION_AVAILABILITY"
+
+	errorDetailReasonConfigurationAvailability = "configuration_availability"
+
+	// ErrorCodeInsufficientCapacity is an error code used in InstanceErrorInfo if there is insufficient capacity.
+	ErrorCodeInsufficientCapacity = "INSUFFICIENT_CAPACITY"
 
 	// ErrorIPSpaceExhausted is an error code used in InstanceErrorInfo if the IP space has been
 	// exhausted.
@@ -76,6 +86,8 @@ const (
 	// be scaled up because the associated reservation's capacity has been exceeded.
 	ErrorReservationCapacityExceeded = "RESERVATION_CAPACITY_EXCEEDED"
 
+	errorDetailReasonMachineUnavailableInReservation = "MACHINE_UNAVAILABLE_IN_RESERVATION"
+
 	// ErrorReservationIncompatible is an error code for InstanceErrorInfo if the node group couldn't
 	// be scaled up because the associated reservation is not compatible with the node group.
 	ErrorReservationIncompatible = "RESERVATION_INCOMPATIBLE"
@@ -91,6 +103,10 @@ const (
 	// ErrorUnsupportedTpuConfiguration is an error code for InstanceErrorInfo if the
 	// node group couldn't be scaled up because of invalid TPU configuration.
 	ErrorUnsupportedTpuConfiguration = "UNSUPPORTED_TPU_CONFIGURATION"
+
+	// ErrorCodeCloudKms is an error code used in InstanceErrorInfo if there were
+	// Cloud Key Management Service (KMS) issues.
+	ErrorCodeCloudKms = "CLOUD_KMS_ERROR"
 
 	// ErrorCodeOther is an error code used in InstanceErrorInfo if other error occurs.
 	ErrorCodeOther = "OTHER"
@@ -131,33 +147,33 @@ type GceInstance struct {
 // AutoscalingGceClient is used for communicating with GCE API.
 type AutoscalingGceClient interface {
 	// reading resources
-	FetchMachineType(zone, machineType string) (*gce.MachineType, error)
+	FetchMachineType(ctx context.Context, zone, machineType string) (*gce.MachineType, error)
 	FetchMachineTypes(zone string) ([]*gce.MachineType, error)
 	FetchAllMigs(zone string) ([]*gce.InstanceGroupManager, error)
-	FetchAllInstances(project, zone string, filter string) ([]GceInstance, error)
-	FetchMig(migRef GceRef) (*gce.InstanceGroupManager, error)
-	FetchMigTargetSize(GceRef) (int64, error)
-	FetchMigBasename(GceRef) (string, error)
-	FetchMigInstances(GceRef) ([]GceInstance, error)
-	FetchMigTemplateName(migRef GceRef) (InstanceTemplateName, error)
-	FetchMigTemplate(migRef GceRef, templateName string, regional bool) (*gce.InstanceTemplate, error)
-	FetchMigsWithName(zone string, filter *regexp.Regexp) ([]string, error)
-	FetchZones(region string) ([]string, error)
+	FetchAllInstances(ctx context.Context, project, zone string, filter string) ([]GceInstance, error)
+	FetchMig(ctx context.Context, migRef GceRef) (*gce.InstanceGroupManager, error)
+	FetchMigTargetSize(context.Context, GceRef) (int64, error)
+	FetchMigBasename(context.Context, GceRef) (string, error)
+	FetchMigInstances(context.Context, GceRef) ([]GceInstance, error)
+	FetchMigTemplateName(ctx context.Context, migRef GceRef) (InstanceTemplateName, error)
+	FetchMigTemplate(ctx context.Context, migRef GceRef, templateName string, regional bool) (*gce.InstanceTemplate, error)
+	FetchMigsWithName(ctx context.Context, zone string, filter *regexp.Regexp) ([]string, error)
+	FetchZones(ctx context.Context, region string) ([]string, error)
 	FetchAvailableCpuPlatforms() (map[string][]string, error)
 	FetchAvailableDiskTypes(zone string) ([]string, error)
 	FetchReservations() ([]*gce.Reservation, error)
 	FetchReservationsInProject(projectId string) ([]*gce.Reservation, error)
-	FetchListManagedInstancesResults(migRef GceRef) (string, error)
+	FetchListManagedInstancesResults(ctx context.Context, migRef GceRef) (string, error)
 
 	// modifying resources
-	ResizeMig(GceRef, int64) error
-	DeleteInstances(migRef GceRef, instances []GceRef) error
-	CreateInstances(GceRef, string, int64, []string) ([]string, error)
+	ResizeMig(context.Context, GceRef, int64) error
+	DeleteInstances(ctx context.Context, migRef GceRef, instances []GceRef) error
+	CreateInstances(context.Context, GceRef, string, int64, []string) ([]string, error)
 
 	// WaitForOperation can be used to poll GCE operations until completion/timeout using WAIT calls.
 	// Calling this is normally not needed when interacting with the client, other methods should call it internally.
 	// Can be used to extend the interface with more methods outside of this package.
-	WaitForOperation(operationName, operationType, project, zone string) error
+	WaitForOperation(ctx context.Context, operationName, operationType, project, zone string) error
 }
 
 type autoscalingGceClientV1 struct {
@@ -216,23 +232,32 @@ func NewCustomAutoscalingGceClientV1(client *http.Client, projectId, serverUrl, 
 	}, nil
 }
 
-func (client *autoscalingGceClientV1) FetchMachineType(zone, machineType string) (*gce.MachineType, error) {
+func (client *autoscalingGceClientV1) FetchMachineType(ctx context.Context, zone, machineType string) (*gce.MachineType, error) {
 	registerRequest("machine_types", "get")
-	ctx, cancel := context.WithTimeout(context.Background(), client.operationPerCallTimeout)
+	start := time.Now()
+	ctx, cancel := context.WithTimeout(ctx, client.operationPerCallTimeout)
 	defer cancel()
-	return client.gceService.MachineTypes.Get(client.projectId, zone, machineType).Context(ctx).Do()
+	resp, err := client.gceService.MachineTypes.Get(client.projectId, zone, machineType).Context(ctx).Do()
+	emitGceLatency("machine_types", "get", resp, err, start)
+	return resp, err
 }
 
 func (client *autoscalingGceClientV1) FetchMachineTypes(zone string) ([]*gce.MachineType, error) {
 	registerRequest("machine_types", "list")
+	start := time.Now()
+	lastRequestStart := start
 	var machineTypes []*gce.MachineType
 	err := client.gceService.MachineTypes.List(client.projectId, zone).Pages(
 		context.TODO(),
 		func(page *gce.MachineTypeList) error {
+			emitGceLatency("machine_types", "list_page", page, nil, lastRequestStart)
 			machineTypes = append(machineTypes, page.Items...)
+			lastRequestStart = time.Now()
 			return nil
 		})
+	emitGceLatency("machine_types", "list", nil, err, start)
 	if err != nil {
+		emitGceLatency("machine_types", "list_page", nil, err, lastRequestStart)
 		return nil, err
 	}
 	return machineTypes, nil
@@ -240,24 +265,32 @@ func (client *autoscalingGceClientV1) FetchMachineTypes(zone string) ([]*gce.Mac
 
 func (client *autoscalingGceClientV1) FetchAllMigs(zone string) ([]*gce.InstanceGroupManager, error) {
 	registerRequest("instance_group_managers", "list")
+	start := time.Now()
+	lastRequestStart := start
 	var migs []*gce.InstanceGroupManager
 	err := client.gceService.InstanceGroupManagers.List(client.projectId, zone).Pages(
 		context.TODO(),
 		func(page *gce.InstanceGroupManagerList) error {
+			emitGceLatency("instance_group_managers", "list_page", page, nil, lastRequestStart)
 			migs = append(migs, page.Items...)
+			lastRequestStart = time.Now()
 			return nil
 		})
+	emitGceLatency("instance_group_managers", "list", nil, err, start)
 	if err != nil {
+		emitGceLatency("instance_group_managers", "list_page", nil, err, lastRequestStart)
 		return nil, err
 	}
 	return migs, nil
 }
 
-func (client *autoscalingGceClientV1) FetchMig(migRef GceRef) (*gce.InstanceGroupManager, error) {
+func (client *autoscalingGceClientV1) FetchMig(ctx context.Context, migRef GceRef) (*gce.InstanceGroupManager, error) {
 	registerRequest("instance_group_managers", "get")
-	ctx, cancel := context.WithTimeout(context.Background(), client.operationPerCallTimeout)
+	start := time.Now()
+	ctx, cancel := context.WithTimeout(ctx, client.operationPerCallTimeout)
 	defer cancel()
 	igm, err := client.gceService.InstanceGroupManagers.Get(migRef.Project, migRef.Zone, migRef.Name).Context(ctx).Do()
+	emitGceLatency("instance_group_managers", "get", igm, err, start)
 	if err != nil {
 		if err, ok := err.(*googleapi.Error); ok {
 			if err.Code == http.StatusNotFound {
@@ -269,70 +302,75 @@ func (client *autoscalingGceClientV1) FetchMig(migRef GceRef) (*gce.InstanceGrou
 	return igm, nil
 }
 
-func (client *autoscalingGceClientV1) FetchMigTargetSize(migRef GceRef) (int64, error) {
-	igm, err := client.FetchMig(migRef)
+func (client *autoscalingGceClientV1) FetchMigTargetSize(ctx context.Context, migRef GceRef) (int64, error) {
+	igm, err := client.FetchMig(ctx, migRef)
 	if err != nil {
 		return 0, err
 	}
 	return igm.TargetSize + igm.TargetSuspendedSize, nil
 }
 
-func (client *autoscalingGceClientV1) FetchMigBasename(migRef GceRef) (string, error) {
-	igm, err := client.FetchMig(migRef)
+func (client *autoscalingGceClientV1) FetchMigBasename(ctx context.Context, migRef GceRef) (string, error) {
+	igm, err := client.FetchMig(ctx, migRef)
 	if err != nil {
 		return "", err
 	}
 	return igm.BaseInstanceName, nil
 }
 
-func (client *autoscalingGceClientV1) FetchListManagedInstancesResults(migRef GceRef) (string, error) {
-	igm, err := client.FetchMig(migRef)
+func (client *autoscalingGceClientV1) FetchListManagedInstancesResults(ctx context.Context, migRef GceRef) (string, error) {
+	igm, err := client.FetchMig(ctx, migRef)
 	if err != nil {
 		return "", err
 	}
 	return igm.ListManagedInstancesResults, nil
 }
 
-func (client *autoscalingGceClientV1) ResizeMig(migRef GceRef, size int64) error {
+func (client *autoscalingGceClientV1) ResizeMig(ctx context.Context, migRef GceRef, size int64) error {
 	registerRequest("instance_group_managers", "resize")
-	ctx, cancel := context.WithTimeout(context.Background(), client.operationPerCallTimeout)
+	start := time.Now()
+	reqCtx, cancel := context.WithTimeout(ctx, client.operationPerCallTimeout)
 	defer cancel()
-	op, err := client.gceService.InstanceGroupManagers.Resize(migRef.Project, migRef.Zone, migRef.Name, size).Context(ctx).Do()
+	op, err := client.gceService.InstanceGroupManagers.Resize(migRef.Project, migRef.Zone, migRef.Name, size).Context(reqCtx).Do()
+	emitGceLatency("instance_group_managers", "resize", op, err, start)
 	if err != nil {
 		return err
 	}
-	return client.WaitForOperation(op.Name, op.OperationType, migRef.Project, migRef.Zone)
+	return client.WaitForOperation(ctx, op.Name, op.OperationType, migRef.Project, migRef.Zone)
 }
 
-func (client *autoscalingGceClientV1) CreateInstances(migRef GceRef, baseName string, delta int64, existingInstanceProviderIds []string) ([]string, error) {
+func (client *autoscalingGceClientV1) CreateInstances(ctx context.Context, migRef GceRef, baseName string, delta int64, existingInstanceProviderIds []string) ([]string, error) {
 	registerRequest("instance_group_managers", "create_instances")
-	ctx, cancel := context.WithTimeout(context.Background(), client.operationPerCallTimeout)
+	start := time.Now()
+	reqCtx, cancel := context.WithTimeout(ctx, client.operationPerCallTimeout)
 	defer cancel()
 	req := gce.InstanceGroupManagersCreateInstancesRequest{}
-	instanceNames := instanceIdsToNamesMap(existingInstanceProviderIds)
+	instanceNames := instanceIdsToNamesMap(ctx, existingInstanceProviderIds)
 	req.Instances = make([]*gce.PerInstanceConfig, 0, delta)
 	createdIds := make([]string, delta)
 	for i := range delta {
-		newInstanceName := generateInstanceName(baseName, instanceNames)
+		newInstanceName := generateInstanceName(ctx, baseName, instanceNames)
 		instanceNames[newInstanceName] = true
 		req.Instances = append(req.Instances, &gce.PerInstanceConfig{Name: newInstanceName})
 		ref := GceRef{migRef.Project, migRef.Zone, newInstanceName}
 		createdIds[i] = ref.ToProviderId()
 	}
 
-	op, err := client.gceService.InstanceGroupManagers.CreateInstances(migRef.Project, migRef.Zone, migRef.Name, &req).Context(ctx).Do()
+	op, err := client.gceService.InstanceGroupManagers.CreateInstances(migRef.Project, migRef.Zone, migRef.Name, &req).Context(reqCtx).Do()
+	emitGceLatency("instance_group_managers", "create_instances", op, err, start)
 	if err != nil {
 		return nil, err
 	}
-	return createdIds, client.WaitForOperation(op.Name, op.OperationType, migRef.Project, migRef.Zone)
+	return createdIds, client.WaitForOperation(ctx, op.Name, op.OperationType, migRef.Project, migRef.Zone)
 }
 
-func instanceIdsToNamesMap(instanceProviderIds []string) map[string]bool {
+func instanceIdsToNamesMap(ctx context.Context, instanceProviderIds []string) map[string]bool {
+	logger := klog.FromContext(ctx)
 	instanceNames := make(map[string]bool, len(instanceProviderIds))
 	for _, inst := range instanceProviderIds {
 		ref, err := GceRefFromProviderId(inst)
 		if err != nil {
-			klog.Warningf("Failed to extract instance name from %q: %v", inst, err)
+			logger.Info("Failed to extract instance name from id", "instanceId", inst, "err", err)
 		} else {
 			inst = ref.Name
 		}
@@ -344,20 +382,25 @@ func instanceIdsToNamesMap(instanceProviderIds []string) map[string]bool {
 // WaitForOperation can be used to poll GCE operations until completion/timeout using WAIT calls.
 // Calling this is normally not needed when interacting with the client, other methods should call it internally.
 // Can be used to extend the interface with more methods outside of this package.
-func (client *autoscalingGceClientV1) WaitForOperation(operationName, operationType, project, zone string) error {
-	ctx, cancel := context.WithTimeout(context.Background(), client.operationWaitTimeout)
+func (client *autoscalingGceClientV1) WaitForOperation(ctx context.Context, operationName, operationType, project, zone string) error {
+	logger := klog.FromContext(ctx)
+	ctx, cancel := context.WithTimeout(ctx, client.operationWaitTimeout)
 	defer cancel()
 
+	start := time.Now()
 	for {
-		klog.V(4).Infof("Waiting for operation %s/%s (%s/%s)", operationType, operationName, project, zone)
+		logger.V(4).Info("Waiting for operation", "operationType", operationType, "operationName", operationName, "project", project, "zone", zone)
 		registerRequest("zone_operations", "wait")
+		requestStart := time.Now()
 		op, err := client.gceService.ZoneOperations.Wait(project, zone, operationName).Context(ctx).Do()
+		emitGceLatency("zone_operations", "wait", op, err, requestStart)
 		if err != nil {
+			emitGceLatency("zone_operations", "wait_polling", op, err, start)
 			return fmt.Errorf("error while waiting for operation %s/%s: %w", operationType, operationName, err)
 		}
-
-		klog.V(4).Infof("Operation %s/%s (%s/%s) status: %s", operationType, operationName, project, zone, op.Status)
+		logger.V(4).Info("Operation status", "operationType", operationType, "operationName", operationName, "project", project, "zone", zone, "status", op.Status)
 		if op.Status == "DONE" {
+			emitGceLatency("zone_operations", "wait_polling", op, err, start)
 			if op.Error != nil {
 				errBytes, err := op.Error.MarshalJSON()
 				if err != nil {
@@ -374,9 +417,10 @@ func (client *autoscalingGceClientV1) WaitForOperation(operationName, operationT
 	}
 }
 
-func (client *autoscalingGceClientV1) DeleteInstances(migRef GceRef, instances []GceRef) error {
+func (client *autoscalingGceClientV1) DeleteInstances(ctx context.Context, migRef GceRef, instances []GceRef) error {
 	registerRequest("instance_group_managers", "delete_instances")
-	ctx, cancel := context.WithTimeout(context.Background(), client.operationPerCallTimeout)
+	start := time.Now()
+	reqCtx, cancel := context.WithTimeout(ctx, client.operationPerCallTimeout)
 	defer cancel()
 	req := gce.InstanceGroupManagersDeleteInstancesRequest{
 		Instances:                      []string{},
@@ -385,30 +429,38 @@ func (client *autoscalingGceClientV1) DeleteInstances(migRef GceRef, instances [
 	for _, i := range instances {
 		req.Instances = append(req.Instances, GenerateInstanceUrl(client.domainUrl, i))
 	}
-	op, err := client.gceService.InstanceGroupManagers.DeleteInstances(migRef.Project, migRef.Zone, migRef.Name, &req).Context(ctx).Do()
+	op, err := client.gceService.InstanceGroupManagers.DeleteInstances(migRef.Project, migRef.Zone, migRef.Name, &req).Context(reqCtx).Do()
+	emitGceLatency("instance_group_managers", "delete_instances", op, err, start)
 	if err != nil {
 		return err
 	}
-	return client.WaitForOperation(op.Name, op.OperationType, migRef.Project, migRef.Zone)
+	return client.WaitForOperation(ctx, op.Name, op.OperationType, migRef.Project, migRef.Zone)
 }
 
-func (client *autoscalingGceClientV1) FetchAllInstances(project, zone, filter string) ([]GceInstance, error) {
+func (client *autoscalingGceClientV1) FetchAllInstances(ctx context.Context, project, zone, filter string) ([]GceInstance, error) {
+	logger := klog.FromContext(ctx)
 	registerRequest("instances", "list")
+	start := time.Now()
+	lastRequestStart := start
 	instances := make([]GceInstance, 0)
 	loggingQuota := klogx.NewLoggingQuota(MaxInstancesLogged)
-	err := client.gceService.Instances.List(project, zone).Filter(filter).Pages(context.Background(), func(page *gce.InstanceList) error {
+	err := client.gceService.Instances.List(project, zone).Filter(filter).Pages(ctx, func(page *gce.InstanceList) error {
+		emitGceLatency("instances", "list_page", page, nil, lastRequestStart)
 		for _, gceInstance := range page.Items {
 			instance, err := externalToInternalInstance(gceInstance, loggingQuota)
 			if err != nil {
-				klog.Errorf("Error converting instance to GceInstance: %v", err)
+				logger.Error(err, "Error converting instance to GceInstance")
 				continue
 			}
 			instances = append(instances, instance)
 		}
+		lastRequestStart = time.Now()
 		return nil
 	})
+	emitGceLatency("instances", "list", nil, err, start)
 	if err != nil {
-		klog.Errorf("Failed listing Instances in zone %s, project %s: %v", zone, project, err)
+		emitGceLatency("instances", "list_page", nil, err, lastRequestStart)
+		logger.Error(err, "Failed listing Instances", "zone", zone, "project", project)
 		return nil, err
 	}
 	klogx.V(5).Over(loggingQuota).Infof("Unable to parse IGM for %v other instances", -loggingQuota.Left())
@@ -458,15 +510,27 @@ func createIgmRef(gceInstance *gce.Instance, project string, loggingQuota *klogx
 	return igmRef
 }
 
-func (client *autoscalingGceClientV1) FetchMigInstances(migRef GceRef) ([]GceInstance, error) {
+func (client *autoscalingGceClientV1) FetchMigInstances(ctx context.Context, migRef GceRef) ([]GceInstance, error) {
+	logger := klog.FromContext(ctx)
 	registerRequest("instance_group_managers", "list_managed_instances")
+	start := time.Now()
+	lastRequestStart := start
 	b := newInstanceListBuilder(migRef)
-	err := client.gceService.InstanceGroupManagers.ListManagedInstances(migRef.Project, migRef.Zone, migRef.Name).Pages(context.Background(), b.loadPage)
+	err := client.gceService.InstanceGroupManagers.ListManagedInstances(migRef.Project, migRef.Zone, migRef.Name).Pages(
+		ctx,
+		func(page *gce.InstanceGroupManagersListManagedInstancesResponse) error {
+			emitGceLatency("instance_group_managers", "list_managed_instances_page", page, nil, lastRequestStart)
+			err := b.loadPage(page)
+			lastRequestStart = time.Now()
+			return err
+		})
+	emitGceLatency("instance_group_managers", "list_managed_instances", nil, err, start)
 	if err != nil {
-		klog.V(4).Infof("Failed MIG info request for %s %s %s: %v", migRef.Project, migRef.Zone, migRef.Name, err)
+		emitGceLatency("instance_group_managers", "list_managed_instances_page", nil, err, lastRequestStart)
+		logger.V(4).Info("Failed MIG info request", "mig", migRef, "err", err)
 		return nil, err
 	}
-	return b.build(), nil
+	return b.build(ctx), nil
 }
 
 type instanceListBuilder struct {
@@ -528,7 +592,13 @@ func (i *instanceListBuilder) gceInstanceToInstance(ref GceRef, gceInstance *gce
 	lastAttemptErrors := getLastAttemptErrors(gceInstance)
 	for _, instanceError := range lastAttemptErrors {
 		i.errorCodeCounts[instanceError.Code]++
-		if newErrorInfo := GetErrorInfo(instanceError.Code, instanceError.Message, gceInstance.InstanceStatus, errorInfo); newErrorInfo != nil {
+		newErrorInfo := GetInstanceErrorInfo(InstanceError{
+			Code:           instanceError.Code,
+			Message:        instanceError.Message,
+			Reasons:        getErrorDetailReasons(instanceError),
+			InstanceStatus: gceInstance.InstanceStatus,
+		}, errorInfo)
+		if newErrorInfo != nil {
 			// override older error
 			errorInfo = newErrorInfo
 		} else {
@@ -558,82 +628,121 @@ func (i *instanceListBuilder) gceInstanceToInstance(ref GceRef, gceInstance *gce
 	return instance
 }
 
-func (i *instanceListBuilder) build() []GceInstance {
+func (i *instanceListBuilder) build(ctx context.Context) []GceInstance {
+	logger := klog.FromContext(ctx)
 	klogx.V(4).Over(i.errorLoggingQuota).Infof("Got %v other GCE instances being created with lastAttemptErrors", -i.errorLoggingQuota.Left())
 	if len(i.errorCodeCounts) > 0 {
-		klog.Warningf("Spotted following instance creation error codes: %#v", i.errorCodeCounts)
+		logger.Info("Spotted following instance creation error codes", "errorCodeCounts", i.errorCodeCounts)
 	}
 	return i.infos
 }
 
+// InstanceError describes a single instance creation error reported by GCE,
+// together with the status of the instance it was reported for.
+type InstanceError struct {
+	// Code is the error code, e.g. "ZONE_RESOURCE_POOL_EXHAUSTED_WITH_DETAILS".
+	Code string
+	// Message is the human-readable error message.
+	Message string
+	// Reasons are the ErrorInfo reasons taken from the structured error details,
+	// e.g. "configuration_availability". Empty if the error has no such details.
+	Reasons []string
+	// InstanceStatus is the status of the instance the error was reported for.
+	InstanceStatus string
+}
+
 // GetErrorInfo maps the error code, error message and instance status to CA instance error info
 func GetErrorInfo(errorCode, errorMessage, instanceStatus string, previousErrorInfo *cloudprovider.InstanceErrorInfo) *cloudprovider.InstanceErrorInfo {
-	if isResourcePoolExhaustedErrorCode(errorCode) {
+	return GetInstanceErrorInfo(InstanceError{
+		Code:           errorCode,
+		Message:        errorMessage,
+		InstanceStatus: instanceStatus,
+	}, previousErrorInfo)
+}
+
+// GetInstanceErrorInfo maps the instance error to CA instance error info.
+func GetInstanceErrorInfo(instanceError InstanceError, previousErrorInfo *cloudprovider.InstanceErrorInfo) *cloudprovider.InstanceErrorInfo {
+	if isConfigurationAvailabilityError(instanceError.Code, instanceError.Reasons) {
+		return &cloudprovider.InstanceErrorInfo{
+			ErrorClass: cloudprovider.OtherErrorClass,
+			ErrorCode:  ErrorCodeConfigurationAvailability,
+		}
+	} else if isResourcePoolExhaustedErrorCode(instanceError.Code) {
 		return &cloudprovider.InstanceErrorInfo{
 			ErrorClass: cloudprovider.OutOfResourcesErrorClass,
 			ErrorCode:  ErrorCodeResourcePoolExhausted,
 		}
-	} else if isQuotaExceededErrorCode(errorCode) {
+	} else if isInsufficientCapacityErrorCode(instanceError.Code) {
+		return &cloudprovider.InstanceErrorInfo{
+			ErrorClass: cloudprovider.OutOfResourcesErrorClass,
+			ErrorCode:  ErrorCodeInsufficientCapacity,
+		}
+	} else if isQuotaExceededErrorCode(instanceError.Code) {
 		return &cloudprovider.InstanceErrorInfo{
 			ErrorClass: cloudprovider.OutOfResourcesErrorClass,
 			ErrorCode:  ErrorCodeQuotaExceeded,
 		}
-	} else if isIPSpaceExhaustedErrorCode(errorCode) {
+	} else if isIPSpaceExhaustedErrorCode(instanceError.Code) {
 		return &cloudprovider.InstanceErrorInfo{
 			ErrorClass: cloudprovider.OtherErrorClass,
 			ErrorCode:  ErrorIPSpaceExhausted,
 		}
-	} else if isPermissionsError(errorCode) {
+	} else if isPermissionsError(instanceError.Code) {
 		return &cloudprovider.InstanceErrorInfo{
 			ErrorClass: cloudprovider.OtherErrorClass,
 			ErrorCode:  ErrorCodePermissions,
 		}
-	} else if isVmExternalIpAccessPolicyConstraintError(errorCode, errorMessage) {
+	} else if isVmExternalIpAccessPolicyConstraintError(instanceError.Code, instanceError.Message) {
 		return &cloudprovider.InstanceErrorInfo{
 			ErrorClass: cloudprovider.OtherErrorClass,
 			ErrorCode:  ErrorCodeVmExternalIpAccessPolicyConstraint,
 		}
-	} else if isReservationNotReady(errorMessage) {
+	} else if isReservationNotReady(instanceError.Message) {
 		return &cloudprovider.InstanceErrorInfo{
 			ErrorClass: cloudprovider.OtherErrorClass,
 			ErrorCode:  ErrorReservationNotReady,
 		}
-	} else if isInvalidReservationError(errorMessage) {
+	} else if isInvalidReservationError(instanceError.Message) {
 		return &cloudprovider.InstanceErrorInfo{
 			ErrorClass: cloudprovider.OtherErrorClass,
 			ErrorCode:  ErrorInvalidReservation,
 		}
-	} else if isReservationNotFound(errorMessage) {
+	} else if isReservationNotFound(instanceError.Message) {
 		return &cloudprovider.InstanceErrorInfo{
 			ErrorClass: cloudprovider.OtherErrorClass,
 			ErrorCode:  ErrorReservationNotFound,
 		}
-	} else if isReservationCapacityExceeded(errorMessage) {
+	} else if isReservationCapacityExceeded(instanceError.Message, instanceError.Reasons) {
 		return &cloudprovider.InstanceErrorInfo{
 			ErrorClass: cloudprovider.OtherErrorClass,
 			ErrorCode:  ErrorReservationCapacityExceeded,
 		}
-	} else if isReservationIncompatible(errorMessage) {
+	} else if isReservationIncompatible(instanceError.Message) {
 		return &cloudprovider.InstanceErrorInfo{
 			ErrorClass: cloudprovider.OtherErrorClass,
 			ErrorCode:  ErrorReservationIncompatible,
 		}
-	} else if isTpuConfigurationInvalidError(errorCode, errorMessage) {
+	} else if isTpuConfigurationInvalidError(instanceError.Code, instanceError.Message) {
 		return &cloudprovider.InstanceErrorInfo{
 			ErrorClass: cloudprovider.OtherErrorClass,
 			ErrorCode:  ErrorUnsupportedTpuConfiguration,
 		}
-	} else if isAutomaticReservationNotAvailableError(errorMessage) {
+	} else if isAutomaticReservationNotAvailableError(instanceError.Message) {
 		return &cloudprovider.InstanceErrorInfo{
 			ErrorClass: cloudprovider.OtherErrorClass,
 			ErrorCode:  ErrorAutomaticReservationsNotAvailable,
 		}
-	} else if isAutomaticReservationsNoCapacity(errorMessage) {
+	} else if isAutomaticReservationsNoCapacity(instanceError.Message) {
 		return &cloudprovider.InstanceErrorInfo{
 			ErrorClass: cloudprovider.OtherErrorClass,
 			ErrorCode:  ErrorAutomaticReservationsNoCapacity,
 		}
-	} else if isInstanceStatusNotRunningYet(instanceStatus) {
+	} else if isCloudKmsError(instanceError.Message) {
+		return &cloudprovider.InstanceErrorInfo{
+			ErrorClass: cloudprovider.OtherErrorClass,
+			ErrorCode:  ErrorCodeCloudKms,
+		}
+	} else if isInstanceStatusNotRunningYet(instanceError.InstanceStatus) {
 		if previousErrorInfo != nil {
 			// keep the current error
 			return previousErrorInfo
@@ -675,8 +784,46 @@ func getLastAttemptErrors(instance *gce.ManagedInstance) []*gce.ManagedInstanceL
 	return nil
 }
 
+// getErrorDetailReasons returns all ErrorInfo reasons attached to the instance error.
+//
+// ErrorDetails is a repeated field with no defined order, and GCE reports several
+// constraints hit by one request as a comma-separated list in a single reason, e.g.
+// "gpu_availability,local_ssd_availability" (see
+// https://cloud.google.com/compute/docs/troubleshooting/troubleshooting-resource-availability).
+// Every detail is therefore scanned and every reason split, so that classification
+// depends neither on the position of a detail nor on the position of a reason in the list.
+func getErrorDetailReasons(instanceError *gce.ManagedInstanceLastAttemptErrorsErrors) []string {
+	if instanceError == nil {
+		return nil
+	}
+	var reasons []string
+	for _, detail := range instanceError.ErrorDetails {
+		if detail == nil || detail.ErrorInfo == nil {
+			continue
+		}
+		for _, reason := range strings.Split(detail.ErrorInfo.Reason, ",") {
+			if reason = strings.TrimSpace(reason); reason != "" {
+				reasons = append(reasons, reason)
+			}
+		}
+	}
+	return reasons
+}
+
+// isConfigurationAvailabilityError reports whether a resource pool exhausted error was
+// caused by a machine type and configuration that the zone does not support. The
+// configuration reason takes precedence over any other reason reported with it: such
+// a request keeps failing on retry, unlike a temporary lack of resources.
+func isConfigurationAvailabilityError(errorCode string, errorDetailReasons []string) bool {
+	return isResourcePoolExhaustedErrorCode(errorCode) && slices.Contains(errorDetailReasons, errorDetailReasonConfigurationAvailability)
+}
+
 func isResourcePoolExhaustedErrorCode(errorCode string) bool {
 	return errorCode == "RESOURCE_POOL_EXHAUSTED" || errorCode == "ZONE_RESOURCE_POOL_EXHAUSTED" || errorCode == "ZONE_RESOURCE_POOL_EXHAUSTED_WITH_DETAILS"
+}
+
+func isInsufficientCapacityErrorCode(errorCode string) bool {
+	return errorCode == "INSUFFICIENT_CAPACITY"
 }
 
 func isQuotaExceededErrorCode(errorCode string) bool {
@@ -701,6 +848,10 @@ func isTpuConfigurationInvalidError(errorCode, errorMessage string) bool {
 		strings.Contains(errorMessage, "Unsupported TPU configuration")
 }
 
+func isCloudKmsError(errorMessage string) bool {
+	return strings.Contains(errorMessage, "Cloud KMS error")
+}
+
 func isInstanceStatusNotRunningYet(instanceStatus string) bool {
 	return instanceStatus == "" || instanceStatus == "PROVISIONING" || instanceStatus == "STAGING"
 }
@@ -714,7 +865,12 @@ func isReservationNotFound(errorMessage string) bool {
 	return re.MatchString(errorMessage)
 }
 
-func isReservationCapacityExceeded(errorMessage string) bool {
+// isReservationCapacityExceeded reports whether an instance creation error indicates
+// that the target reservation has no available capacity for the request.
+func isReservationCapacityExceeded(errorMessage string, errorDetailReasons []string) bool {
+	if slices.Contains(errorDetailReasons, errorDetailReasonMachineUnavailableInReservation) {
+		return true
+	}
 	re := regexp.MustCompile("Specified reservation (.*) does not have available resources for the request.")
 	return re.MatchString(errorMessage)
 }
@@ -741,23 +897,26 @@ func isInvalidReservationError(errorMessage string) bool {
 	return false
 }
 
-func generateInstanceName(baseName string, existingNames map[string]bool) string {
+func generateInstanceName(ctx context.Context, baseName string, existingNames map[string]bool) string {
+	logger := klog.FromContext(ctx)
 	for i := 0; i < 100; i++ {
 		name := fmt.Sprintf("%v-%v", baseName, rand.String(4))
 		if ok, _ := existingNames[name]; !ok {
 			return name
 		}
 	}
-	klog.Warning("Unable to create unique name for a new instance, duplicate name might occur")
+	logger.Info("Unable to create unique name for a new instance, duplicate name might occur")
 	name := fmt.Sprintf("%v-%v", baseName, rand.String(4))
 	return name
 }
 
-func (client *autoscalingGceClientV1) FetchZones(region string) ([]string, error) {
+func (client *autoscalingGceClientV1) FetchZones(ctx context.Context, region string) ([]string, error) {
 	registerRequest("regions", "get")
-	ctx, cancel := context.WithTimeout(context.Background(), client.operationPerCallTimeout)
+	start := time.Now()
+	ctx, cancel := context.WithTimeout(ctx, client.operationPerCallTimeout)
 	defer cancel()
 	r, err := client.gceService.Regions.Get(client.projectId, region).Context(ctx).Do()
+	emitGceLatency("regions", "get", r, err, start)
 	if err != nil {
 		return nil, fmt.Errorf("cannot get zones for GCE region %s: %v", region, err)
 	}
@@ -769,70 +928,96 @@ func (client *autoscalingGceClientV1) FetchZones(region string) ([]string, error
 }
 
 func (client *autoscalingGceClientV1) FetchAvailableCpuPlatforms() (map[string][]string, error) {
+	start := time.Now()
+	lastRequestStart := start
 	availableCpuPlatforms := make(map[string][]string)
 	err := client.gceService.Zones.List(client.projectId).Pages(
 		context.TODO(),
 		func(zones *gce.ZoneList) error {
+			emitGceLatency("zones", "list_page", zones, nil, lastRequestStart)
 			for _, zone := range zones.Items {
 				availableCpuPlatforms[zone.Name] = zone.AvailableCpuPlatforms
 			}
+			lastRequestStart = time.Now()
 			return nil
 		})
+	emitGceLatency("zones", "list", nil, err, start)
 	if err != nil {
+		emitGceLatency("zones", "list_page", nil, err, lastRequestStart)
 		return nil, err
 	}
 	return availableCpuPlatforms, nil
 }
 
 func (client *autoscalingGceClientV1) FetchAvailableDiskTypes(zone string) ([]string, error) {
+	start := time.Now()
+	lastRequestStart := start
 	availableDiskTypes := []string{}
 
 	req := client.gceService.DiskTypes.List(client.projectId, zone)
-	if err := req.Pages(context.TODO(), func(page *gce.DiskTypeList) error {
+	err := req.Pages(context.TODO(), func(page *gce.DiskTypeList) error {
+		emitGceLatency("disk_types", "list_page", page, nil, lastRequestStart)
 		for _, diskType := range page.Items {
 			availableDiskTypes = append(availableDiskTypes, diskType.Name)
 		}
+		lastRequestStart = time.Now()
 		return nil
-	}); err != nil {
+	})
+	emitGceLatency("disk_types", "list", nil, err, start)
+	if err != nil {
+		emitGceLatency("disk_types", "list_page", nil, err, lastRequestStart)
 		return nil, err
 	}
 
 	return availableDiskTypes, nil
 }
 
-func (client *autoscalingGceClientV1) FetchMigTemplateName(migRef GceRef) (InstanceTemplateName, error) {
-	igm, err := client.FetchMig(migRef)
+func (client *autoscalingGceClientV1) FetchMigTemplateName(ctx context.Context, migRef GceRef) (InstanceTemplateName, error) {
+	igm, err := client.FetchMig(ctx, migRef)
 	if err != nil {
 		return InstanceTemplateName{}, err
 	}
 	return InstanceTemplateNameFromUrl(igm.InstanceTemplate)
 }
 
-func (client *autoscalingGceClientV1) FetchMigTemplate(migRef GceRef, templateName string, regional bool) (*gce.InstanceTemplate, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), client.operationPerCallTimeout)
+func (client *autoscalingGceClientV1) FetchMigTemplate(ctx context.Context, migRef GceRef, templateName string, regional bool) (*gce.InstanceTemplate, error) {
+	start := time.Now()
+	ctx, cancel := context.WithTimeout(ctx, client.operationPerCallTimeout)
 	defer cancel()
 	if regional {
 		zoneHyphenIndex := strings.LastIndex(migRef.Zone, "-")
 		region := migRef.Zone[:zoneHyphenIndex]
 		registerRequest("region_instance_templates", "get")
-		return client.gceService.RegionInstanceTemplates.Get(migRef.Project, region, templateName).Context(ctx).Do()
+		tmpl, err := client.gceService.RegionInstanceTemplates.Get(migRef.Project, region, templateName).Context(ctx).Do()
+		emitGceLatency("region_instance_templates", "get", tmpl, err, start)
+		return tmpl, err
 	}
 	registerRequest("instance_templates", "get")
-	return client.gceService.InstanceTemplates.Get(migRef.Project, templateName).Context(ctx).Do()
+	tmpl, err := client.gceService.InstanceTemplates.Get(migRef.Project, templateName).Context(ctx).Do()
+	emitGceLatency("instance_templates", "get", tmpl, err, start)
+	return tmpl, err
 }
 
-func (client *autoscalingGceClientV1) FetchMigsWithName(zone string, name *regexp.Regexp) ([]string, error) {
+func (client *autoscalingGceClientV1) FetchMigsWithName(ctx context.Context, zone string, name *regexp.Regexp) ([]string, error) {
+	logger := klog.FromContext(ctx)
+	start := time.Now()
+	lastRequestStart := start
 	filter := fmt.Sprintf("name eq %s", name)
 	links := make([]string, 0)
 	registerRequest("instance_groups", "list")
 	req := client.gceService.InstanceGroups.List(client.projectId, zone).Filter(filter)
-	if err := req.Pages(context.TODO(), func(page *gce.InstanceGroupList) error {
+	err := req.Pages(ctx, func(page *gce.InstanceGroupList) error {
+		emitGceLatency("instance_groups", "list_page", page, nil, lastRequestStart)
 		for _, ig := range page.Items {
 			links = append(links, ig.SelfLink)
-			klog.V(3).Infof("found managed instance group %s matching regexp %s", ig.Name, name)
+			logger.V(3).Info("Found managed instance group matching regexp", "migName", ig.Name, "regexp", name)
 		}
+		lastRequestStart = time.Now()
 		return nil
-	}); err != nil {
+	})
+	emitGceLatency("instance_groups", "list", nil, err, start)
+	if err != nil {
+		emitGceLatency("instance_groups", "list_page", nil, err, lastRequestStart)
 		return nil, fmt.Errorf("cannot list managed instance groups: %v", err)
 	}
 	return links, nil
@@ -843,13 +1028,21 @@ func (client *autoscalingGceClientV1) FetchReservations() ([]*gce.Reservation, e
 }
 
 func (client *autoscalingGceClientV1) FetchReservationsInProject(projectId string) ([]*gce.Reservation, error) {
+	start := time.Now()
+	lastRequestStart := start
 	reservations := make([]*gce.Reservation, 0)
 	call := client.gceService.Reservations.AggregatedList(projectId)
 	err := call.Pages(context.TODO(), func(ls *gce.ReservationAggregatedList) error {
+		emitGceLatency("reservations", "aggregated_list_page", ls, nil, lastRequestStart)
 		for _, items := range ls.Items {
 			reservations = append(reservations, items.Reservations...)
 		}
+		lastRequestStart = time.Now()
 		return nil
 	})
+	emitGceLatency("reservations", "aggregated_list", nil, err, start)
+	if err != nil {
+		emitGceLatency("reservations", "aggregated_list_page", nil, err, lastRequestStart)
+	}
 	return reservations, err
 }

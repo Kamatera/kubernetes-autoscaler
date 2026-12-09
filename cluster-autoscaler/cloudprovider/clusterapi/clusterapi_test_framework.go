@@ -26,6 +26,7 @@ import (
 	"testing"
 	"time"
 
+	authv1 "k8s.io/api/authorization/v1"
 	autoscalingv1 "k8s.io/api/autoscaling/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -35,7 +36,6 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/wait"
-	"k8s.io/autoscaler/cluster-autoscaler/cloudprovider"
 	fakediscovery "k8s.io/client-go/discovery/fake"
 	fakedynamic "k8s.io/client-go/dynamic/fake"
 	"k8s.io/client-go/informers"
@@ -43,6 +43,7 @@ import (
 	fakescale "k8s.io/client-go/scale/fake"
 	clientgotesting "k8s.io/client-go/testing"
 	klog "k8s.io/klog/v2"
+	"sigs.k8s.io/cluster-autoscaler/pkg/cloudprovider"
 )
 
 type scalableTestType string
@@ -50,6 +51,7 @@ type scalableTestType string
 const (
 	machineSetType        scalableTestType = "MachineSet"
 	machineDeploymentType scalableTestType = "MachineDeployment"
+	machinePoolType       scalableTestType = "MachinePool"
 )
 
 type testConfigBuilder struct {
@@ -83,6 +85,7 @@ func (b *testConfigBuilder) Build() *TestConfig {
 		panic("scalable API type must be specified")
 	}
 	isMachineDeployment := b.scalableType == machineDeploymentType
+	isMachinePool := b.scalableType == machinePoolType
 	configCount := 1
 
 	return createTestConfigs(
@@ -93,6 +96,7 @@ func (b *testConfigBuilder) Build() *TestConfig {
 			configCount,
 			b.nodeCount,
 			isMachineDeployment,
+			isMachinePool,
 			b.annotations,
 			b.capacity,
 			b.nodeInfo,
@@ -107,6 +111,7 @@ func (b *testConfigBuilder) BuildMultiple(configCount int) []*TestConfig {
 		panic("scalable API type must be specified")
 	}
 	isMachineDeployment := b.scalableType == machineDeploymentType
+	isMachinePool := b.scalableType == machinePoolType
 
 	return createTestConfigs(
 		createTestSpecs(
@@ -116,6 +121,7 @@ func (b *testConfigBuilder) BuildMultiple(configCount int) []*TestConfig {
 			configCount,
 			b.nodeCount,
 			isMachineDeployment,
+			isMachinePool,
 			b.annotations,
 			b.capacity,
 			b.nodeInfo,
@@ -132,6 +138,11 @@ func (b *testConfigBuilder) ForMachineSet() *testConfigBuilder {
 
 func (b *testConfigBuilder) ForMachineDeployment() *testConfigBuilder {
 	b.scalableType = machineDeploymentType
+	return b
+}
+
+func (b *testConfigBuilder) ForMachinePool() *testConfigBuilder {
+	b.scalableType = machinePoolType
 	return b
 }
 
@@ -288,9 +299,9 @@ func createTestConfigs(specs ...TestSpec) []*TestConfig {
 			}
 		}
 
-		if !spec.rootIsMachineDeployment {
+		if !spec.rootIsMachineDeployment && !spec.rootIsMachinePool {
 			config.machineSet.SetAnnotations(spec.annotations)
-		} else {
+		} else if spec.rootIsMachineDeployment {
 			machineSetLabels["machineDeploymentName"] = spec.machineDeploymentName
 
 			machineDeploymentLabels := map[string]string{
@@ -356,16 +367,89 @@ func createTestConfigs(specs ...TestSpec) []*TestConfig {
 					panic(err)
 				}
 			}
-		}
-		config.machineSet.SetLabels(machineSetLabels)
-		if err := unstructured.SetNestedStringMap(config.machineSet.Object, machineSetLabels, "spec", "selector", "matchLabels"); err != nil {
-			panic(err)
+		} else if spec.rootIsMachinePool {
+			config.machinePool = &unstructured.Unstructured{
+				Object: map[string]interface{}{
+					"kind":       machinePoolKind,
+					"apiVersion": "cluster.x-k8s.io/v1beta1",
+					"metadata": map[string]interface{}{
+						"name":      spec.machinePoolName,
+						"namespace": spec.namespace,
+						"uid":       spec.machinePoolName,
+					},
+					"spec": map[string]interface{}{
+						"clusterName": spec.clusterName,
+						"replicas":    int64(spec.nodeCount),
+						"template": map[string]interface{}{
+							"spec": map[string]interface{}{
+								"infrastructureRef": map[string]interface{}{
+									"apiGroup": "infrastructure.cluster.x-k8s.io",
+									"kind":     machineTemplateKind,
+									"name":     "TestMachineTemplate",
+								},
+								"metadata": map[string]interface{}{
+									"labels": map[string]interface{}{},
+								},
+							},
+						},
+					},
+					"status": map[string]interface{}{},
+				},
+			}
+			config.machinePool.SetAnnotations(spec.annotations)
+
+			if spec.nodeCount > 0 {
+				providerIDs := make([]interface{}, spec.nodeCount)
+				for j := 0; j < spec.nodeCount; j++ {
+					providerIDs[j] = fmt.Sprintf("test:////%s-%s-nodeid-%d",
+						spec.namespace, spec.machinePoolName, j)
+				}
+				if err := unstructured.SetNestedSlice(
+					config.machinePool.Object,
+					providerIDs,
+					"spec", "providerIDList",
+				); err != nil {
+					panic(err)
+				}
+			}
+
+			if spec.managedLabels != nil {
+				if err := unstructured.SetNestedStringMap(config.machinePool.Object, spec.managedLabels, "spec", "template", "spec", "metadata", "labels"); err != nil {
+					panic(err)
+				}
+			}
+
+			if spec.specTaints != nil {
+				rawTaints := make([]interface{}, len(spec.specTaints))
+				for i, t := range spec.specTaints {
+					rawTaints[i] = t
+				}
+				if err := unstructured.SetNestedSlice(config.machinePool.Object, rawTaints, "spec", "template", "spec", "taints"); err != nil {
+					panic(err)
+				}
+			}
 		}
 
-		machineOwner := metav1.OwnerReference{
-			Name: config.machineSet.GetName(),
-			Kind: config.machineSet.GetKind(),
-			UID:  config.machineSet.GetUID(),
+		if !spec.rootIsMachinePool {
+			config.machineSet.SetLabels(machineSetLabels)
+			if err := unstructured.SetNestedStringMap(config.machineSet.Object, machineSetLabels, "spec", "selector", "matchLabels"); err != nil {
+				panic(err)
+			}
+		}
+
+		var machineOwner metav1.OwnerReference
+		if spec.rootIsMachinePool {
+			machineOwner = metav1.OwnerReference{
+				Name: config.machinePool.GetName(),
+				Kind: config.machinePool.GetKind(),
+				UID:  config.machinePool.GetUID(),
+			}
+		} else {
+			machineOwner = metav1.OwnerReference{
+				Name: config.machineSet.GetName(),
+				Kind: config.machineSet.GetKind(),
+				UID:  config.machineSet.GetUID(),
+			}
 		}
 
 		if spec.capacity != nil || spec.nodeInfo != nil {
@@ -424,6 +508,7 @@ type TestSpec struct {
 	namespace               string
 	nodeCount               int
 	rootIsMachineDeployment bool
+	rootIsMachinePool       bool
 }
 
 func createTestSpecs(
@@ -433,6 +518,7 @@ func createTestSpecs(
 	scalableResourceCount int,
 	nodeCount int,
 	isMachineDeployment bool,
+	isMachinePool bool,
 	annotations map[string]string,
 	capacity map[string]string,
 	nodeInfo map[string]string,
@@ -442,7 +528,7 @@ func createTestSpecs(
 	var specs []TestSpec
 
 	for i := 0; i < scalableResourceCount; i++ {
-		specs = append(specs, createTestSpec(namespace, clusterName, fmt.Sprintf("%s-%d", namePrefix, i), nodeCount, isMachineDeployment, annotations, capacity, nodeInfo, managedLabels, specTaints))
+		specs = append(specs, createTestSpec(namespace, clusterName, fmt.Sprintf("%s-%d", namePrefix, i), nodeCount, isMachineDeployment, isMachinePool, annotations, capacity, nodeInfo, managedLabels, specTaints))
 	}
 
 	return specs
@@ -454,6 +540,7 @@ func createTestSpec(
 	name string,
 	nodeCount int,
 	isMachineDeployment bool,
+	isMachinePool bool,
 	annotations map[string]string,
 	capacity map[string]string,
 	nodeInfo map[string]string,
@@ -467,10 +554,12 @@ func createTestSpec(
 		specTaints:              specTaints,
 		machineDeploymentName:   name,
 		machineSetName:          name,
+		machinePoolName:         name,
 		clusterName:             clusterName,
 		namespace:               namespace,
 		nodeCount:               nodeCount,
 		rootIsMachineDeployment: isMachineDeployment,
+		rootIsMachinePool:       isMachinePool,
 		nodeInfo:                nodeInfo,
 	}
 }
@@ -544,9 +633,11 @@ const fifteenSecondDuration = time.Second * 15
 type testMachineController struct {
 	*machineController
 
-	stopCh           chan struct{}
-	testingTb        testing.TB
-	dynamicClientset *fakedynamic.FakeDynamicClient
+	stopCh              chan struct{}
+	testingTb           testing.TB
+	dynamicClientset    *fakedynamic.FakeDynamicClient
+	managementClientset *fakekube.Clientset
+	discoveryClient     *fakediscovery.FakeDiscovery
 }
 
 // NewTestMachineController returns a new machineController wrapped by a test harness and associated with a testing interface.
@@ -554,6 +645,20 @@ func NewTestMachineController(t testing.TB) *testMachineController {
 	t.Helper()
 
 	kubeclientSet := fakekube.NewSimpleClientset()
+	managementClientset := fakekube.NewSimpleClientset()
+	managementClientset.PrependReactor("create", "selfsubjectaccessreviews", func(action clientgotesting.Action) (bool, runtime.Object, error) {
+		createAction, ok := action.(clientgotesting.CreateAction)
+		if !ok {
+			return false, nil, nil
+		}
+		sar, ok := createAction.GetObject().(*authv1.SelfSubjectAccessReview)
+		if !ok {
+			return false, nil, nil
+		}
+		sar = sar.DeepCopy()
+		sar.Status.Allowed = true
+		return true, sar, nil
+	})
 	dynamicClientset := fakedynamic.NewSimpleDynamicClientWithCustomListKinds(
 		runtime.NewScheme(),
 		map[schema.GroupVersionResource]string{
@@ -743,7 +848,7 @@ func NewTestMachineController(t testing.TB) *testMachineController {
 	scaleClient.AddReactor("*", "*", scaleReactor)
 
 	stopCh := make(chan struct{})
-	controller, err := newMachineController(dynamicClientset, kubeclientSet, discoveryClient, scaleClient, cloudprovider.NodeGroupDiscoveryOptions{}, stopCh)
+	controller, err := newMachineController(dynamicClientset, managementClientset, kubeclientSet, discoveryClient, scaleClient, cloudprovider.NodeGroupDiscoveryOptions{}, stopCh)
 	if err != nil {
 		t.Fatal("failed to create test controller")
 	}
@@ -753,10 +858,12 @@ func NewTestMachineController(t testing.TB) *testMachineController {
 	}
 
 	return &testMachineController{
-		machineController: controller,
-		stopCh:            stopCh,
-		testingTb:         t,
-		dynamicClientset:  dynamicClientset,
+		machineController:   controller,
+		stopCh:              stopCh,
+		testingTb:           t,
+		dynamicClientset:    dynamicClientset,
+		managementClientset: managementClientset,
+		discoveryClient:     discoveryClient,
 	}
 }
 

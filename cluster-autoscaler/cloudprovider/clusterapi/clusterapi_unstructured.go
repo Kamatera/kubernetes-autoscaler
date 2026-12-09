@@ -36,9 +36,9 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/validation"
-	"k8s.io/autoscaler/cluster-autoscaler/cloudprovider"
 	klog "k8s.io/klog/v2"
 	"k8s.io/utils/ptr"
+	"sigs.k8s.io/cluster-autoscaler/pkg/cloudprovider"
 )
 
 type unstructuredScalableResource struct {
@@ -115,11 +115,21 @@ func (r *unstructuredScalableResource) Replicas() (int, error) {
 }
 
 func (r *unstructuredScalableResource) SetSize(nreplicas int) error {
-	switch {
-	case nreplicas > r.maxSize:
-		return fmt.Errorf("size increase too large - desired:%d max:%d", nreplicas, r.maxSize)
-	case nreplicas < r.minSize:
+	if nreplicas < r.minSize {
 		return fmt.Errorf("size decrease too large - desired:%d min:%d", nreplicas, r.minSize)
+	}
+
+	currentSize, err := r.Replicas()
+	if err != nil {
+		return err
+	}
+
+	// Only enforce maxSize when scaling up. When scaling down (e.g. current
+	// replicas already exceed maxSize because the user lowered the annotation),
+	// we must allow the decrease so the autoscaler can converge toward the
+	// desired range.
+	if nreplicas > r.maxSize && nreplicas > currentSize {
+		return fmt.Errorf("size increase too large - desired:%d max:%d", nreplicas, r.maxSize)
 	}
 
 	gvr, err := r.GroupVersionResource()
@@ -402,8 +412,10 @@ func (r *unstructuredScalableResource) InstanceResourceSlices(nodeName string) (
 			Spec: resourceapi.ResourceSliceSpec{
 				Driver:   driver,
 				NodeName: &nodeName,
+				// TODO: Derive ResourceSliceCount from the number of generated ResourceSlices instead of hard-coding it.
 				Pool: resourceapi.ResourcePool{
-					Name: nodeName,
+					Name:               nodeName,
+					ResourceSliceCount: 1,
 				},
 			},
 		}
@@ -505,7 +517,7 @@ func (r *unstructuredScalableResource) readInfrastructureReferenceResource() (*u
 
 	apiGroup, ok := infraref["apiGroup"]
 	if ok {
-		if apiversion, err = getKindPreferredVersion(r.controller.managementDiscoveryClient, apiGroup, kind); err != nil {
+		if apiversion, err = r.controller.kindPreferredVersion(apiGroup, kind); err != nil {
 			klog.V(4).Infof("Unable to read preferred version for kind %s in api group %s, error: %v", kind, apiGroup, err)
 			return nil, err
 		}

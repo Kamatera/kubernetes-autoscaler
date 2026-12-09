@@ -115,6 +115,40 @@ func TestUpdateNotRequired(t *testing.T) {
 	assert.Exactly(t, []*corev1.Pod{}, result, "Pod should not be updated")
 }
 
+func TestAddPodWithNilRecommendation(t *testing.T) {
+	for _, tc := range []struct {
+		name                       string
+		updateMode                 vpa_types.UpdateMode
+		withPriorInfeasibleAttempt bool
+	}{
+		{name: "Recreate", updateMode: vpa_types.UpdateModeRecreate, withPriorInfeasibleAttempt: true},
+		{name: "InPlaceWithPriorInfeasibleAttempt", updateMode: vpa_types.UpdateModeInPlace, withPriorInfeasibleAttempt: true},
+		{name: "InPlaceWithoutPriorInfeasibleAttempt", updateMode: vpa_types.UpdateModeInPlace},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pod := test.Pod().WithName("POD1").AddContainer(test.Container().WithName(containerName).Get()).Get()
+			vpa := test.VerticalPodAutoscaler().WithContainer(containerName).WithTarget("4", "10M").WithUpdateMode(tc.updateMode).Get()
+
+			recommendationProcessor := &test.RecommendationProcessorMock{}
+			recommendationProcessor.On("Apply").Return(nil, nil).Once()
+			// No priority should be calculated when the processed recommendation is nil.
+			priorityProcessor := NewFakeProcessor(map[string]PodPriority{})
+			calculator := NewUpdatePriorityCalculator(vpa, updateconfig, recommendationProcessor, priorityProcessor)
+
+			infeasibleAttempts := map[types.UID]*vpa_types.RecommendedPodResources{}
+			if tc.withPriorInfeasibleAttempt {
+				infeasibleAttempts[pod.UID] = test.Recommendation().WithContainer(containerName).WithTarget("4", "10M").Get()
+			}
+			timestampNow := pod.Status.StartTime.Add(time.Hour * 24)
+			assert.NotPanics(t, func() {
+				calculator.AddPod(pod, timestampNow, infeasibleAttempts)
+			})
+			assert.Empty(t, calculator.GetSortedPods(NewDefaultPodEvictionAdmission()), "Pod without a recommendation should not be updated")
+			recommendationProcessor.AssertExpectations(t)
+		})
+	}
+}
+
 // TODO: add expects to fake processor
 func TestUseProcessor(t *testing.T) {
 	processedRecommendation := test.Recommendation().WithContainer(containerName).WithTarget("4", "10M").Get()
@@ -320,6 +354,43 @@ func TestDontUpdatePodWithOOMAfterLongRun(t *testing.T) {
 	assert.Exactly(t, []*corev1.Pod{}, result, "Pod shouldn't be updated")
 }
 
+func TestDontUpdatePodWithStaleQuickOOM(t *testing.T) {
+	pod := test.Pod().WithName("POD1").AddContainer(test.Container().WithName(containerName).WithCPURequest(resource.MustParse("4")).Get()).Get()
+
+	// Pretend that the test pod started 11 hours ago.
+	timestampNow := pod.Status.StartTime.Add(time.Hour * 11)
+
+	// Short runtime, but the OOM itself is well outside EvictAfterOOMThreshold.
+	pod.Status.ContainerStatuses = []corev1.ContainerStatus{
+		{
+			LastTerminationState: corev1.ContainerState{
+				Terminated: &corev1.ContainerStateTerminated{
+					Reason:     "OOMKilled",
+					FinishedAt: metav1.NewTime(timestampNow.Add(-10 * 24 * time.Hour)),
+					StartedAt:  metav1.NewTime(timestampNow.Add(-10*24*time.Hour - 2*time.Minute)),
+				},
+			},
+		},
+	}
+
+	// Pod is within the recommended range.
+	vpa := test.VerticalPodAutoscaler().WithContainer(containerName).
+		WithTarget("5", "").
+		WithLowerBound("1", "").
+		WithUpperBound("6", "").Get()
+
+	priorityProcessor := NewFakeProcessor(map[string]PodPriority{
+		"POD1": {ScaleUp: true, ResourceDiff: 0.25},
+	})
+	updateconfig := UpdateConfig{MinChangePriority: 0.5, PodLifetimeUpdateThreshold: time.Hour * 12, EvictAfterOOMThreshold: 10 * time.Minute}
+	calculator := NewUpdatePriorityCalculator(
+		vpa, updateconfig, &test.FakeRecommendationProcessor{}, priorityProcessor)
+
+	calculator.AddPod(pod, timestampNow, make(map[types.UID]*vpa_types.RecommendedPodResources))
+	result := calculator.GetSortedPods(NewDefaultPodEvictionAdmission())
+	assert.Exactly(t, []*corev1.Pod{}, result, "Stale quick OOM should not force an update")
+}
+
 func TestQuickOOM_VpaOvservedContainers(t *testing.T) {
 	tests := []struct {
 		name       string
@@ -486,11 +557,11 @@ func TestNoPods(t *testing.T) {
 
 type pod1Admission struct{}
 
-func (p *pod1Admission) LoopInit([]*corev1.Pod, map[*vpa_types.VerticalPodAutoscaler][]*corev1.Pod) {}
-func (p *pod1Admission) Admit(pod *corev1.Pod, recommendation *vpa_types.RecommendedPodResources) bool {
+func (*pod1Admission) LoopInit([]*corev1.Pod, map[*vpa_types.VerticalPodAutoscaler][]*corev1.Pod) {}
+func (*pod1Admission) Admit(pod *corev1.Pod, recommendation *vpa_types.RecommendedPodResources) bool {
 	return pod.Name == "POD1"
 }
-func (p *pod1Admission) CleanUp() {}
+func (*pod1Admission) CleanUp() {}
 
 func TestAdmission(t *testing.T) {
 	pod1 := test.Pod().WithName("POD1").AddContainer(test.Container().WithName(containerName).WithCPURequest(resource.MustParse("2")).Get()).Get()

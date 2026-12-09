@@ -33,14 +33,14 @@ import (
 
 	azerrors "github.com/Azure/azure-sdk-for-go-extensions/pkg/errors"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
-	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/compute/armcompute/v6"
-	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/storage/armstorage"
+	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/compute/armcompute/v7"
+	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/storage/armstorage/v2"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob"
 
-	"k8s.io/autoscaler/cluster-autoscaler/cloudprovider"
-	"k8s.io/autoscaler/cluster-autoscaler/version"
 	klog "k8s.io/klog/v2"
 	"k8s.io/utils/ptr"
+	"sigs.k8s.io/cluster-autoscaler/pkg/cloudprovider"
+	"sigs.k8s.io/cluster-autoscaler/pkg/version"
 )
 
 const (
@@ -102,6 +102,8 @@ const (
 	vmPowerStateDeallocating = "PowerState/deallocating"
 	vmPowerStateDeallocated  = "PowerState/deallocated"
 	vmPowerStateUnknown      = "PowerState/unknown"
+
+	vmProvisioningStateFailed = "ProvisioningState/failed"
 )
 
 var (
@@ -652,6 +654,21 @@ func isKnownVmPowerState(powerState string) bool {
 		vmPowerStateUnknown:      true,
 	}
 	return knownPowerStates[powerState]
+}
+
+func failedProvisioningReason(statuses []*armcompute.InstanceViewStatus) (string, string) {
+	for _, status := range statuses {
+		if status == nil || status.Code == nil {
+			continue
+		}
+		if *status.Code == vmProvisioningStateFailed {
+			return "", ptr.Deref(status.Message, "")
+		}
+		if reason, ok := strings.CutPrefix(*status.Code, vmProvisioningStateFailed+"/"); ok {
+			return reason, ptr.Deref(status.Message, "")
+		}
+	}
+	return "", ""
 }
 
 func vmPowerStateFromStatuses(statuses []*armcompute.InstanceViewStatus) string {

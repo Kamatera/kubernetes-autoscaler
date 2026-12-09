@@ -20,11 +20,9 @@ import (
 	"context"
 
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/labels"
-	"k8s.io/klog/v2"
+	"k8s.io/client-go/tools/cache"
 
 	vpa_types "k8s.io/autoscaler/vertical-pod-autoscaler/pkg/apis/autoscaling.k8s.io/v1"
-	vpa_lister "k8s.io/autoscaler/vertical-pod-autoscaler/pkg/client/listers/autoscaling.k8s.io/v1"
 	"k8s.io/autoscaler/vertical-pod-autoscaler/pkg/target"
 	controllerfetcher "k8s.io/autoscaler/vertical-pod-autoscaler/pkg/target/controller_fetcher"
 	vpa_api_util "k8s.io/autoscaler/vertical-pod-autoscaler/pkg/utils/vpa"
@@ -37,62 +35,29 @@ type Matcher interface {
 }
 
 type matcher struct {
-	vpaLister         vpa_lister.VerticalPodAutoscalerLister
+	// vpaIndexer must have the vpa_api_util.TargetRefIndex index registered.
+	vpaIndexer        cache.Indexer
 	selectorFetcher   target.VpaTargetSelectorFetcher
 	controllerFetcher controllerfetcher.ControllerFetcher
 }
 
 // NewMatcher returns a new VPA matcher.
-func NewMatcher(vpaLister vpa_lister.VerticalPodAutoscalerLister,
+func NewMatcher(vpaIndexer cache.Indexer,
 	selectorFetcher target.VpaTargetSelectorFetcher,
 	controllerFetcher controllerfetcher.ControllerFetcher) Matcher {
-	return &matcher{vpaLister: vpaLister,
+	return &matcher{vpaIndexer: vpaIndexer,
 		selectorFetcher:   selectorFetcher,
 		controllerFetcher: controllerFetcher}
 }
 
 func (m *matcher) GetMatchingVPA(ctx context.Context, pod *corev1.Pod) *vpa_types.VerticalPodAutoscaler {
-	parentController, err := vpa_api_util.FindParentControllerForPod(ctx, pod, m.controllerFetcher)
-	if err != nil {
-		klog.ErrorS(err, "Failed to get parent controller for pod", "pod", klog.KObj(pod))
-		return nil
-	}
-	if parentController == nil {
-		return nil
-	}
+	finder := vpa_api_util.NewControllingVPAFinder(m.vpaIndexer, m.selectorFetcher, m.controllerFetcher, admitsPods)
+	vpa, _ := finder.GetControllingVPAForPod(ctx, pod)
+	return vpa
+}
 
-	configs, err := m.vpaLister.VerticalPodAutoscalers(pod.Namespace).List(labels.Everything())
-	if err != nil {
-		klog.ErrorS(err, "Failed to get vpa configs")
-		return nil
-	}
-
-	var controllingVpa *vpa_types.VerticalPodAutoscaler
-	for _, vpaConfig := range configs {
-		if vpa_api_util.GetUpdateMode(vpaConfig) == vpa_types.UpdateModeOff && !vpa_api_util.HasStartupBoost(vpaConfig) {
-			continue
-		}
-		if vpaConfig.Spec.TargetRef == nil {
-			klog.V(5).InfoS("Skipping VPA object because targetRef is not defined. If this is a v1beta1 object, switch to v1", "vpa", klog.KObj(vpaConfig))
-			continue
-		}
-		if vpaConfig.Spec.TargetRef.Kind != parentController.Kind ||
-			vpaConfig.Namespace != parentController.Namespace ||
-			vpaConfig.Spec.TargetRef.Name != parentController.Name {
-			continue // This pod is not associated to the right controller
-		}
-
-		selector, err := m.selectorFetcher.Fetch(ctx, vpaConfig)
-		if err != nil {
-			klog.V(3).InfoS("Skipping VPA object because we cannot fetch selector", "vpa", klog.KObj(vpaConfig), "error", err)
-			continue
-		}
-
-		vpaWithSelector := &vpa_api_util.VpaWithSelector{Vpa: vpaConfig, Selector: selector}
-		if vpa_api_util.PodMatchesVPA(pod, vpaWithSelector) && vpa_api_util.Stronger(vpaConfig, controllingVpa) {
-			controllingVpa = vpaConfig
-		}
-	}
-
-	return controllingVpa
+// admitsPods reports whether the admission controller should act on Pods
+// controlled by the VPA.
+func admitsPods(vpa *vpa_types.VerticalPodAutoscaler) bool {
+	return vpa_api_util.GetUpdateMode(vpa) != vpa_types.UpdateModeOff || vpa_api_util.HasStartupBoost(vpa)
 }

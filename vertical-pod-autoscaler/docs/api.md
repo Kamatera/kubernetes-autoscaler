@@ -46,7 +46,7 @@ _Appears in:_
 | `mode` _[ContainerScalingMode](#containerscalingmode)_ | Whether autoscaler is enabled for the container. The default is "Auto". |  | Enum: [Auto Off] <br />Optional: \{\} <br /> |
 | `minAllowed` _[ResourceList](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.36/#resourcelist-v1-core)_ | Specifies the minimal amount of resources that will be recommended<br />for the container. The default is no minimum. |  | Optional: \{\} <br /> |
 | `maxAllowed` _[ResourceList](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.36/#resourcelist-v1-core)_ | Specifies the maximum amount of resources that will be recommended<br />for the container. The default is no maximum. |  | Optional: \{\} <br /> |
-| `controlledResources` _[ResourceName](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.36/#resourcename-v1-core)_ | Specifies the type of recommendations that will be computed<br />(and possibly applied) by VPA.<br />If not specified, the default of [ResourceCPU, ResourceMemory] will be used. |  |  |
+| `controlledResources` _[ResourceName](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.36/#resourcename-v1-core)_ | Specifies the type of recommendations that will be computed<br />(and possibly applied) by VPA.<br />If not specified, the default of [cpu, memory] will be used. |  |  |
 | `controlledValues` _[ContainerControlledValues](#containercontrolledvalues)_ | Specifies which resource values should be controlled.<br />The default is "RequestsAndLimits". |  | Enum: [RequestsAndLimits RequestsOnly] <br />Optional: \{\} <br /> |
 | `oomBumpUpRatio` _[Quantity](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.36/#quantity-resource-api)_ | oomBumpUpRatio is the ratio to increase memory when OOM is detected. |  | Optional: \{\} <br /> |
 | `oomMinBumpUp` _[Quantity](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.36/#quantity-resource-api)_ | oomMinBumpUp is the minimum increase in memory when OOM is detected. |  | Optional: \{\} <br /> |
@@ -110,6 +110,23 @@ _Appears in:_
 | `changeRequirement` _[EvictionChangeRequirement](#evictionchangerequirement)_ |  |  | Enum: [TargetHigherThanRequests TargetLowerThanRequests] <br /> |
 
 
+#### GenericStartupBoost
+
+
+
+GenericStartupBoost defines the startup boost policy for a resource.
+
+
+
+_Appears in:_
+- [StartupBoost](#startupboost)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `type` _[StartupBoostType](#startupboosttype)_ | type specifies the kind of boost to apply.<br />Supported values are: "Factor", "Quantity".<br />No startupboost will be applied for unrecognized values. |  | Enum: [Factor Quantity] <br />Required: \{\} <br /> |
+| `factor` _integer_ | factor specifies the factor to apply to the resource request.<br />This field is required when Type is "Factor". |  | Optional: \{\} <br /> |
+| `quantity` _[Quantity](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.36/#quantity-resource-api)_ | quantity specifies the absolute resource quantity to be used as the<br />resource request and limit during the boost phase.<br />This field is required when Type is "Quantity". |  | Optional: \{\} <br /> |
+| `durationSeconds` _integer_ | durationSeconds indicates for how long to keep the pod boosted after it goes to Ready.<br />Defaults to 0. |  | Optional: \{\} <br /> |
 
 
 #### HistogramCheckpoint

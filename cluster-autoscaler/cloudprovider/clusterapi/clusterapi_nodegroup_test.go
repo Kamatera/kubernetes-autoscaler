@@ -27,16 +27,22 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	authv1 "k8s.io/api/authorization/v1"
 	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/wait"
-	"k8s.io/autoscaler/cluster-autoscaler/cloudprovider"
-	"k8s.io/autoscaler/cluster-autoscaler/config"
-	gpuapis "k8s.io/autoscaler/cluster-autoscaler/utils/gpu"
+	clientgotesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/utils/ptr"
+	"sigs.k8s.io/cluster-autoscaler/pkg/cloudprovider"
+	"sigs.k8s.io/cluster-autoscaler/pkg/config"
+	gpuapis "sigs.k8s.io/cluster-autoscaler/pkg/utils/gpu"
 )
 
 const (
@@ -180,35 +186,35 @@ func TestNodeGroupNewNodeGroupConstructor(t *testing.T) {
 			t.Errorf("expected %q, got %q", testConfig.spec.namespace, ng.scalableResource.Namespace())
 		}
 
-		if ng.MinSize() != tc.minSize {
-			t.Errorf("expected %v, got %v", tc.minSize, ng.MinSize())
+		if ng.MinSize(context.Background()) != tc.minSize {
+			t.Errorf("expected %v, got %v", tc.minSize, ng.MinSize(context.Background()))
 		}
 
-		if ng.MaxSize() != tc.maxSize {
-			t.Errorf("expected %v, got %v", tc.maxSize, ng.MaxSize())
+		if ng.MaxSize(context.Background()) != tc.maxSize {
+			t.Errorf("expected %v, got %v", tc.maxSize, ng.MaxSize(context.Background()))
 		}
 
 		if ng.Id() != expectedID {
 			t.Errorf("expected %q, got %q", expectedID, ng.Id())
 		}
 
-		if ng.Debug() != expectedDebug {
-			t.Errorf("expected %q, got %q", expectedDebug, ng.Debug())
+		if ng.Debug(context.Background()) != expectedDebug {
+			t.Errorf("expected %q, got %q", expectedDebug, ng.Debug(context.Background()))
 		}
 
-		if exists := ng.Exist(); !exists {
+		if exists := ng.Exist(context.Background()); !exists {
 			t.Errorf("expected %t, got %t", true, exists)
 		}
 
-		if _, err := ng.Create(); err != cloudprovider.ErrAlreadyExist {
+		if _, err := ng.Create(context.Background()); err != cloudprovider.ErrAlreadyExist {
 			t.Error("expected error")
 		}
 
-		if err := ng.Delete(); err != cloudprovider.ErrNotImplemented {
+		if err := ng.Delete(context.Background()); err != cloudprovider.ErrNotImplemented {
 			t.Error("expected error")
 		}
 
-		if result := ng.Autoprovisioned(); result {
+		if result := ng.Autoprovisioned(context.Background()); result {
 			t.Errorf("expected %t, got %t", false, result)
 		}
 
@@ -277,7 +283,7 @@ func TestNodeGroupIncreaseSizeErrors(t *testing.T) {
 		}
 
 		ng := nodegroups[0].(*nodegroup)
-		currReplicas, err := ng.TargetSize()
+		currReplicas, err := ng.TargetSize(context.Background())
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -288,7 +294,7 @@ func TestNodeGroupIncreaseSizeErrors(t *testing.T) {
 
 		errors := len(tc.errorMsg) > 0
 
-		err = ng.IncreaseSize(tc.delta)
+		err = ng.IncreaseSize(context.Background(), tc.delta)
 		if errors && err == nil {
 			t.Fatal("expected an error")
 		}
@@ -375,7 +381,7 @@ func TestNodeGroupIncreaseSize(t *testing.T) {
 		}
 
 		ng := nodegroups[0].(*nodegroup)
-		currReplicas, err := ng.TargetSize()
+		currReplicas, err := ng.TargetSize(context.Background())
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -384,7 +390,7 @@ func TestNodeGroupIncreaseSize(t *testing.T) {
 			t.Errorf("initially expected %v, got %v", tc.initial, currReplicas)
 		}
 
-		if err := ng.IncreaseSize(tc.delta); err != nil {
+		if err := ng.IncreaseSize(context.Background(), tc.delta); err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
 
@@ -491,6 +497,7 @@ func TestNodeGroupDecreaseTargetSize(t *testing.T) {
 				unstructured.RemoveNestedField(machine.Object, "spec", "providerID")
 			}
 			unstructured.SetNestedField(machine.Object, "FailureMessage", "status", "failureMessage")
+			unstructured.SetNestedField(machine.Object, "Failed", "status", "phase")
 
 			if err := controller.UpdateResource(controller.machineInformer, controller.machineResource, machine); err != nil {
 				t.Fatalf("unexpected error updating machine, got %v", err)
@@ -568,7 +575,7 @@ func TestNodeGroupDecreaseTargetSize(t *testing.T) {
 			if ng == nil {
 				return false, nil
 			}
-			currReplicas, err := ng.TargetSize()
+			currReplicas, err := ng.TargetSize(context.Background())
 			if err != nil {
 				return true, fmt.Errorf("unexpected error: %v", err)
 			}
@@ -577,7 +584,7 @@ func TestNodeGroupDecreaseTargetSize(t *testing.T) {
 				return true, fmt.Errorf("expected %v, got %v", tc.initial+tc.targetSizeIncrement, currReplicas)
 			}
 
-			if err := ng.DecreaseTargetSize(tc.delta); (err != nil) != tc.expectedError {
+			if err := ng.DecreaseTargetSize(context.Background(), tc.delta); (err != nil) != tc.expectedError {
 				return true, fmt.Errorf("expected error: %v, got: %v", tc.expectedError, err)
 			}
 
@@ -782,7 +789,7 @@ func TestNodeGroupDecreaseSizeErrors(t *testing.T) {
 		}
 
 		ng := nodegroups[0].(*nodegroup)
-		currReplicas, err := ng.TargetSize()
+		currReplicas, err := ng.TargetSize(context.Background())
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -793,7 +800,7 @@ func TestNodeGroupDecreaseSizeErrors(t *testing.T) {
 
 		errors := len(tc.errorMsg) > 0
 
-		err = ng.DecreaseTargetSize(tc.delta)
+		err = ng.DecreaseTargetSize(context.Background(), tc.delta)
 		if errors && err == nil {
 			t.Fatal("expected an error")
 		}
@@ -870,7 +877,7 @@ func TestNodeGroupDeleteNodes(t *testing.T) {
 		}
 
 		ng := nodegroups[0].(*nodegroup)
-		nodeNames, err := ng.Nodes()
+		nodeNames, err := ng.Nodes(context.Background())
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -889,7 +896,7 @@ func TestNodeGroupDeleteNodes(t *testing.T) {
 			}
 		}
 
-		if err := ng.DeleteNodes(testConfig.nodes[5:]); err != nil {
+		if err := ng.DeleteNodes(context.Background(), testConfig.nodes[5:]); err != nil {
 			t.Errorf("unexpected error: %v", err)
 		}
 
@@ -976,7 +983,7 @@ func TestNodeGroupMachineSetDeleteNodesWithMismatchedNodes(t *testing.T) {
 		}
 
 		// Deleting nodes that are not in ng0 should fail.
-		err0 := ng0.DeleteNodes(testConfig1.nodes)
+		err0 := ng0.DeleteNodes(context.Background(), testConfig1.nodes)
 		if err0 == nil {
 			t.Error("expected an error")
 		}
@@ -988,7 +995,7 @@ func TestNodeGroupMachineSetDeleteNodesWithMismatchedNodes(t *testing.T) {
 		}
 
 		// Deleting nodes that are not in ng1 should fail.
-		err1 := ng1.DeleteNodes(testConfig0.nodes)
+		err1 := ng1.DeleteNodes(context.Background(), testConfig0.nodes)
 		if err1 == nil {
 			t.Error("expected an error")
 		}
@@ -999,13 +1006,13 @@ func TestNodeGroupMachineSetDeleteNodesWithMismatchedNodes(t *testing.T) {
 
 		// Deleting from correct node group should fail because
 		// replicas would become <= 0.
-		if err := ng0.DeleteNodes(testConfig0.nodes); err == nil {
+		if err := ng0.DeleteNodes(context.Background(), testConfig0.nodes); err == nil {
 			t.Error("expected error")
 		}
 
 		// Deleting from correct node group should fail because
 		// replicas would become <= 0.
-		if err := ng1.DeleteNodes(testConfig1.nodes); err == nil {
+		if err := ng1.DeleteNodes(context.Background(), testConfig1.nodes); err == nil {
 			t.Error("expected error")
 		}
 	}
@@ -1056,6 +1063,202 @@ func TestNodeGroupMachineSetDeleteNodesWithMismatchedNodes(t *testing.T) {
 	})
 }
 
+// Repeating the deletion of one machine before the API server stamps a
+// deletion timestamp must not lower the target size twice. The autoscaler
+// retries an unregistered node on every pass, and the delete-machine
+// annotation is not treated as "already handled" by DeleteNodes.
+func TestNodeGroupDeleteNodesRepeatedBeforeDeletionTimestamp(t *testing.T) {
+	test := func(t *testing.T, testConfig *TestConfig) {
+		// A machine without a node reference is reported as pending and is the
+		// population the autoscaler retries on every pass.
+		pending := testConfig.machines[len(testConfig.machines)-1]
+		unstructured.RemoveNestedField(pending.Object, "status", "nodeRef")
+
+		controller := NewTestMachineController(t)
+		defer controller.Stop()
+		controller.AddTestConfigs(testConfig)
+
+		nodegroups, err := controller.nodeGroups()
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if l := len(nodegroups); l != 1 {
+			t.Fatalf("expected 1 nodegroup, got %d", l)
+		}
+
+		ng := nodegroups[0].(*nodegroup)
+
+		providerIDs, err := ng.Nodes(context.Background())
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		var node *corev1.Node
+		for _, id := range providerIDs {
+			if strings.HasPrefix(id.Id, pendingMachinePrefix) {
+				node = &corev1.Node{
+					ObjectMeta: metav1.ObjectMeta{Name: id.Id},
+					Spec:       corev1.NodeSpec{ProviderID: id.Id},
+				}
+			}
+		}
+		if node == nil {
+			t.Fatalf("expected one pending machine, got %d provider IDs", len(providerIDs))
+		}
+
+		currentTarget := func() (int, error) {
+			ngs, err := controller.nodeGroups()
+			if err != nil {
+				return 0, err
+			}
+			return ngs[0].TargetSize(context.Background())
+		}
+
+		if err := ng.DeleteNodes(context.Background(), []*corev1.Node{node}); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := wait.PollUntilContextTimeout(ctx, 100*time.Millisecond, 5*time.Second, true, func(context.Context) (bool, error) {
+			target, err := currentTarget()
+			return target == 9, err
+		}); err != nil {
+			target, _ := currentTarget()
+			t.Fatalf("after first deletion: expected target 9, got %d", target)
+		}
+
+		ngs, err := controller.nodeGroups()
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if err := ngs[0].DeleteNodes(context.Background(), []*corev1.Node{node}); err != nil {
+			t.Fatalf("unexpected error on repeat: %v", err)
+		}
+		time.Sleep(500 * time.Millisecond)
+		target, err := currentTarget()
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if target != 9 {
+			t.Errorf("repeating the deletion of an already-annotated machine lowered the target: expected 9, got %d", target)
+		}
+	}
+
+	annotations := map[string]string{
+		nodeGroupMinSizeAnnotationKey: "1",
+		nodeGroupMaxSizeAnnotationKey: "10",
+	}
+
+	t.Run("MachineSet", func(t *testing.T) {
+		test(t, NewTestConfigBuilder().
+			ForMachineSet().
+			WithNodeCount(10).
+			WithAnnotations(annotations).
+			Build())
+	})
+
+	t.Run("MachineDeployment", func(t *testing.T) {
+		test(t, NewTestConfigBuilder().
+			ForMachineDeployment().
+			WithNodeCount(10).
+			WithAnnotations(annotations).
+			Build())
+	})
+}
+
+// A machine reported as pending can register a node before the autoscaler acts
+// on the instance list that still shows it as pending.
+func TestNodeGroupDeleteNodesSkipsMachineThatRegisteredSincePending(t *testing.T) {
+	test := func(t *testing.T, testConfig *TestConfig) {
+		registered := testConfig.machines[0]
+		// Removing status.nodeRef makes the provider report this machine as
+		// pending, which lets the autoscaler ask to delete a machine that already
+		// has a Node.
+		unstructured.RemoveNestedField(registered.Object, "status", "nodeRef")
+
+		controller := NewTestMachineController(t)
+		defer controller.Stop()
+		controller.AddTestConfigs(testConfig)
+
+		nodegroups, err := controller.nodeGroups()
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if l := len(nodegroups); l != 1 {
+			t.Fatalf("expected 1 nodegroup, got %d", l)
+		}
+		ng := nodegroups[0].(*nodegroup)
+
+		instances, err := ng.Nodes(context.Background())
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		pendingProviderID := ""
+		for _, instance := range instances {
+			if strings.HasPrefix(instance.Id, pendingMachinePrefix) {
+				pendingProviderID = instance.Id
+			}
+		}
+		if pendingProviderID == "" {
+			t.Fatalf("expected one pending machine, got %d instances", len(instances))
+		}
+
+		if err := unstructured.SetNestedField(registered.Object, map[string]interface{}{
+			"kind": "Node",
+			"name": fmt.Sprintf("%s-node", registered.GetName()),
+		}, "status", "nodeRef"); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if err := controller.UpdateResource(controller.machineInformer, controller.machineResource, registered); err != nil {
+			t.Fatalf("unexpected error registering the machine: %v", err)
+		}
+
+		node := &corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{Name: pendingProviderID},
+			Spec:       corev1.NodeSpec{ProviderID: pendingProviderID},
+		}
+		if err := ng.DeleteNodes(context.Background(), []*corev1.Node{node}); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+
+		machine, err := controller.machineInformer.Lister().ByNamespace(registered.GetNamespace()).Get(registered.GetName())
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if _, annotated := machine.(*unstructured.Unstructured).GetAnnotations()[machineDeleteAnnotationKey]; annotated {
+			t.Errorf("machine %q registered a node and must not be marked for deletion", registered.GetName())
+		}
+
+		replicas, err := ng.scalableResource.Replicas()
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if replicas != 10 {
+			t.Errorf("machine %q registered a node and must not lower the target size: expected 10, got %d", registered.GetName(), replicas)
+		}
+	}
+
+	annotations := map[string]string{
+		nodeGroupMinSizeAnnotationKey: "1",
+		nodeGroupMaxSizeAnnotationKey: "10",
+	}
+
+	t.Run("MachineSet", func(t *testing.T) {
+		test(t, NewTestConfigBuilder().
+			ForMachineSet().
+			WithNodeCount(10).
+			WithAnnotations(annotations).
+			Build())
+	})
+
+	t.Run("MachineDeployment", func(t *testing.T) {
+		test(t, NewTestConfigBuilder().
+			ForMachineDeployment().
+			WithNodeCount(10).
+			WithAnnotations(annotations).
+			Build())
+	})
+}
+
 func TestNodeGroupDeleteNodesTwice(t *testing.T) {
 	addDeletionTimestampToMachine := func(controller *machineController, node *corev1.Node) error {
 		m, err := controller.findMachineByProviderID(normalizedProviderString(node.Spec.ProviderID))
@@ -1098,7 +1301,7 @@ func TestNodeGroupDeleteNodesTwice(t *testing.T) {
 		}
 
 		ng := nodegroups[0].(*nodegroup)
-		nodeNames, err := ng.Nodes()
+		nodeNames, err := ng.Nodes(context.Background())
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -1110,8 +1313,8 @@ func TestNodeGroupDeleteNodesTwice(t *testing.T) {
 		if len(nodeNames) <= expectedSize {
 			t.Fatalf("expected more nodes than the expected size: %d <= %d", len(nodeNames), expectedSize)
 		}
-		if ng.MinSize() >= expectedSize {
-			t.Fatalf("expected min size to be less than expected size: %d >= %d", ng.MinSize(), expectedSize)
+		if ng.MinSize(context.Background()) >= expectedSize {
+			t.Fatalf("expected min size to be less than expected size: %d >= %d", ng.MinSize(context.Background()), expectedSize)
 		}
 
 		if len(nodeNames) != len(testConfig.nodes) {
@@ -1139,7 +1342,7 @@ func TestNodeGroupDeleteNodesTwice(t *testing.T) {
 		}
 
 		// Delete all nodes over the expectedSize
-		if err := ng.DeleteNodes(nodesToBeDeleted); err != nil {
+		if err := ng.DeleteNodes(context.Background(), nodesToBeDeleted); err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
 
@@ -1157,7 +1360,7 @@ func TestNodeGroupDeleteNodesTwice(t *testing.T) {
 			if err != nil {
 				return false, err
 			}
-			targetSize, err := nodegroups[0].TargetSize()
+			targetSize, err := nodegroups[0].TargetSize(context.Background())
 			if err != nil {
 				return false, err
 			}
@@ -1174,7 +1377,7 @@ func TestNodeGroupDeleteNodesTwice(t *testing.T) {
 		ng = nodegroups[0].(*nodegroup)
 
 		// Check the nodegroup is at the expected size
-		actualSize, err := ng.TargetSize()
+		actualSize, err := ng.TargetSize(context.Background())
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -1203,7 +1406,7 @@ func TestNodeGroupDeleteNodesTwice(t *testing.T) {
 		// Attempt to delete the nodes again which verifies
 		// that nodegroup.DeleteNodes() skips over nodes that
 		// have a non-nil DeletionTimestamp value.
-		if err := ng.DeleteNodes(nodesToBeDeleted); err != nil {
+		if err := ng.DeleteNodes(context.Background(), nodesToBeDeleted); err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
 
@@ -1269,7 +1472,7 @@ func TestNodeGroupDeleteNodesSequential(t *testing.T) {
 		}
 
 		ng := nodegroups[0].(*nodegroup)
-		nodeNames, err := ng.Nodes()
+		nodeNames, err := ng.Nodes(context.Background())
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -1281,8 +1484,8 @@ func TestNodeGroupDeleteNodesSequential(t *testing.T) {
 		if len(nodeNames) <= expectedSize {
 			t.Fatalf("expected more nodes than the expected size: %d <= %d", len(nodeNames), expectedSize)
 		}
-		if ng.MinSize() >= expectedSize {
-			t.Fatalf("expected min size to be less than expected size: %d >= %d", ng.MinSize(), expectedSize)
+		if ng.MinSize(context.Background()) >= expectedSize {
+			t.Fatalf("expected min size to be less than expected size: %d >= %d", ng.MinSize(context.Background()), expectedSize)
 		}
 
 		if len(nodeNames) != len(testConfig.nodes) {
@@ -1324,7 +1527,7 @@ func TestNodeGroupDeleteNodesSequential(t *testing.T) {
 		}
 
 		for node, nodeGroup := range nodeToNodeGroup {
-			if err := nodeGroup.DeleteNodes([]*corev1.Node{node}); err != nil {
+			if err := nodeGroup.DeleteNodes(context.Background(), []*corev1.Node{node}); err != nil {
 				t.Fatalf("unexpected error deleting node: %v", err)
 			}
 		}
@@ -1405,6 +1608,10 @@ func TestNodeGroupWithFailedMachine(t *testing.T) {
 			t.Fatalf("unexpected error setting nested field: %v", err)
 		}
 
+		if err := unstructured.SetNestedField(machine.Object, "Failed", "status", "phase"); err != nil {
+			t.Fatalf("unexpected error setting nested field: %v", err)
+		}
+
 		if err := controller.UpdateResource(controller.machineInformer, controller.machineResource, machine); err != nil {
 			t.Fatalf("unexpected error updating machine, got %v", err)
 		}
@@ -1419,7 +1626,7 @@ func TestNodeGroupWithFailedMachine(t *testing.T) {
 		}
 
 		ng := nodegroups[0]
-		nodeNames, err := ng.Nodes()
+		nodeNames, err := ng.Nodes(context.Background())
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -1584,6 +1791,7 @@ func TestNodeGroupTemplateNodeInfo(t *testing.T) {
 					"kubernetes.io/os":                 "windows",
 					"kubernetes.io/arch":               "arm64",
 					"node.kubernetes.io/instance-type": "instance1",
+					"topology.kubernetes.io/zone":      "us-east-1a",
 				},
 				expectedCapacity: map[corev1.ResourceName]int64{
 					corev1.ResourceCPU:    2,
@@ -1595,6 +1803,7 @@ func TestNodeGroupTemplateNodeInfo(t *testing.T) {
 					"kubernetes.io/os":                 "windows",
 					"kubernetes.io/arch":               "arm64",
 					"node.kubernetes.io/instance-type": "instance1",
+					"topology.kubernetes.io/zone":      "us-east-1a",
 				},
 			},
 		},
@@ -1775,7 +1984,7 @@ func TestNodeGroupTemplateNodeInfo(t *testing.T) {
 		}
 
 		ng := nodegroups[0]
-		nodeInfo, err := ng.TemplateNodeInfo()
+		nodeInfo, err := ng.TemplateNodeInfo(context.Background())
 		if config.expectedErr != nil {
 			if err != config.expectedErr {
 				t.Fatalf("expected error: %v, but got: %v", config.expectedErr, err)
@@ -1966,7 +2175,7 @@ func TestNodeGroupGetOptions(t *testing.T) {
 		}
 
 		ng := nodegroups[0]
-		opts, err := ng.GetOptions(defaultOptions)
+		opts, err := ng.GetOptions(context.Background(), defaultOptions)
 		assert.NoError(t, err)
 		assert.Equal(t, expectedOptions, opts)
 	}
@@ -2080,6 +2289,7 @@ func TestNodeGroupNodesInstancesStatus(t *testing.T) {
 			machine := testConfig.machines[2].DeepCopy()
 			unstructured.SetNestedField(machine.Object, "node-1", "status", "nodeRef", "name")
 			unstructured.SetNestedField(machine.Object, "ErrorMessage", "status", "errorMessage")
+			unstructured.SetNestedField(machine.Object, "Failed", "status", "phase")
 
 			if err := controller.UpdateResource(controller.machineInformer, controller.machineResource, machine); err != nil {
 				t.Fatalf("unexpected error updating machine, got %v", err)
@@ -2125,7 +2335,7 @@ func TestNodeGroupNodesInstancesStatus(t *testing.T) {
 		}
 
 		ng := nodegroups[0]
-		instances, err := ng.Nodes()
+		instances, err := ng.Nodes(context.Background())
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -2210,6 +2420,250 @@ func TestNodeGroupNodesInstancesStatus(t *testing.T) {
 	})
 }
 
+func TestNodeGroupMachinePoolDeleteNodes(t *testing.T) {
+	type testCase struct {
+		description         string
+		nodeCount           int
+		nodesToDelete       int
+		expectedError       bool
+		errorMsg            string
+		useUnknownNode      bool
+		emptyProviderIDList bool
+	}
+
+	testCases := []testCase{
+		{
+			// Happy path: node providerID is found in MachinePool providerIDList
+			description:   "happy path: node providerID found in MachinePool providerIDList, scale-down allowed",
+			nodeCount:     3,
+			nodesToDelete: 1,
+			expectedError: false,
+		},
+		{
+			// Error case: node providerID NOT found in MachinePool providerIDList
+			description:    "error: node providerID not found in MachinePool providerIDList, scale-down rejected",
+			nodeCount:      3,
+			nodesToDelete:  1,
+			expectedError:  true,
+			errorMsg:       "no node group found for node",
+			useUnknownNode: true,
+		},
+		{
+			// Edge case: empty providerIDList
+			description:   "edge case: MachinePool has empty providerIDList, scale-down rejected",
+			nodeCount:     0,
+			nodesToDelete: 1,
+			expectedError: true,
+			errorMsg:      "min size reached",
+		},
+		{
+			description:         "error: node providerID known to controller but not in MachinePool providerIDList",
+			nodeCount:           3,
+			nodesToDelete:       1,
+			expectedError:       true,
+			errorMsg:            "no node group found for node",
+			emptyProviderIDList: true,
+		},
+	}
+
+	annotations := map[string]string{
+		nodeGroupMinSizeAnnotationKey: "1",
+		nodeGroupMaxSizeAnnotationKey: "10",
+	}
+	capacity := map[string]string{
+		"cpu":    "2",
+		"memory": "4Gi",
+	}
+	t.Run("MachinePool", func(t *testing.T) {
+		for _, tc := range testCases {
+			t.Run(tc.description, func(t *testing.T) {
+				testConfig := NewTestConfigBuilder().
+					ForMachinePool().
+					WithNodeCount(tc.nodeCount).
+					WithAnnotations(annotations).
+					WithCapacity(capacity).
+					Build()
+
+				controller := NewTestMachineController(t)
+				defer controller.Stop()
+				controller.AddTestConfigs(testConfig)
+
+				if tc.emptyProviderIDList {
+					updatedPool := testConfig.machinePool.DeepCopy()
+					unstructured.RemoveNestedField(updatedPool.Object, "spec", "providerIDList")
+					if err := controller.machinePoolInformer.Informer().GetStore().Update(updatedPool); err != nil {
+						t.Fatalf("failed to update machinePool in store: %v", err)
+					}
+					for i := range testConfig.machines {
+						if err := controller.DeleteResource(
+							controller.machineInformer,
+							controller.machineResource,
+							testConfig.machines[i],
+						); err != nil {
+							t.Fatalf("failed to delete machine from store: %v", err)
+						}
+					}
+				}
+
+				nodegroups, err := controller.nodeGroups()
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+
+				if l := len(nodegroups); l != 1 {
+					t.Fatalf("expected 1 nodegroup, got %d", l)
+				}
+
+				ng := nodegroups[0].(*nodegroup)
+
+				var nodesToDelete []*corev1.Node
+				if !tc.useUnknownNode && !tc.emptyProviderIDList && tc.nodesToDelete > 0 && len(testConfig.nodes) > 0 {
+					nodesToDelete = testConfig.nodes[:tc.nodesToDelete]
+				} else {
+					// Node not belonging to this MachinePool
+					nodesToDelete = []*corev1.Node{
+						{
+							Spec: corev1.NodeSpec{
+								ProviderID: "azure:///subscriptions/unknown/virtualMachineScaleSets/unknown/virtualMachines/0",
+							},
+						},
+					}
+				}
+
+				err = ng.DeleteNodes(context.Background(), nodesToDelete)
+				if tc.expectedError {
+					if err == nil {
+						t.Fatal("expected an error but got none")
+					}
+					if tc.errorMsg != "" && !strings.Contains(err.Error(), tc.errorMsg) {
+						t.Errorf("expected error to contain %q, got %q", tc.errorMsg, err.Error())
+					}
+				} else {
+					if err != nil {
+						t.Fatalf("unexpected error: %v", err)
+					}
+				}
+			})
+		}
+	})
+}
+
+func TestNodeGroupMachinePoolProviderIDList(t *testing.T) {
+	type testCase struct {
+		description     string
+		nodeProviderID  string
+		poolProviderIDs []string
+		expectAllowed   bool
+	}
+
+	testCases := []testCase{
+		{
+			description:    "happy path: providerID found in list",
+			nodeProviderID: "azure:///subscriptions/sub1/virtualMachineScaleSets/vmss1/virtualMachines/0",
+			poolProviderIDs: []string{
+				"azure:///subscriptions/sub1/virtualMachineScaleSets/vmss1/virtualMachines/0",
+				"azure:///subscriptions/sub1/virtualMachineScaleSets/vmss1/virtualMachines/1",
+				"azure:///subscriptions/sub1/virtualMachineScaleSets/vmss1/virtualMachines/2",
+			},
+			expectAllowed: true,
+		},
+		{
+			description:    "error: providerID not found in list",
+			nodeProviderID: "azure:///subscriptions/sub1/virtualMachineScaleSets/vmss1/virtualMachines/99",
+			poolProviderIDs: []string{
+				"azure:///subscriptions/sub1/virtualMachineScaleSets/vmss1/virtualMachines/0",
+				"azure:///subscriptions/sub1/virtualMachineScaleSets/vmss1/virtualMachines/1",
+			},
+			expectAllowed: false,
+		},
+		{
+			description:     "edge case: empty providerIDList",
+			nodeProviderID:  "azure:///subscriptions/sub1/virtualMachineScaleSets/vmss1/virtualMachines/0",
+			poolProviderIDs: []string{},
+			expectAllowed:   false,
+		},
+		{
+			description:    "edge case: multiple MachinePools, only one matching",
+			nodeProviderID: "azure:///subscriptions/sub1/virtualMachineScaleSets/vmss2/virtualMachines/0",
+			poolProviderIDs: []string{
+				"azure:///subscriptions/sub1/virtualMachineScaleSets/vmss1/virtualMachines/0",
+				"azure:///subscriptions/sub1/virtualMachineScaleSets/vmss2/virtualMachines/0",
+			},
+			expectAllowed: true,
+		},
+	}
+
+	annotations := map[string]string{
+		nodeGroupMinSizeAnnotationKey: "1",
+		nodeGroupMaxSizeAnnotationKey: "10",
+	}
+	capacity := map[string]string{
+		"cpu":    "2",
+		"memory": "4Gi",
+	}
+	for _, tc := range testCases {
+		t.Run(tc.description, func(t *testing.T) {
+			testConfig := NewTestConfigBuilder().
+				ForMachinePool().
+				WithNodeCount(len(tc.poolProviderIDs)).
+				WithAnnotations(annotations).
+				WithCapacity(capacity).
+				Build()
+
+			controller := NewTestMachineController(t)
+			defer controller.Stop()
+			controller.AddTestConfigs(testConfig)
+
+			if len(tc.poolProviderIDs) > 0 {
+				rawIDs := make([]interface{}, len(tc.poolProviderIDs))
+				for i, id := range tc.poolProviderIDs {
+					rawIDs[i] = id
+				}
+				if err := unstructured.SetNestedSlice(
+					testConfig.machinePool.Object,
+					rawIDs,
+					"spec", "providerIDList",
+				); err != nil {
+					t.Fatalf("failed to set providerIDList: %v", err)
+				}
+				controller.UpdateResource(
+					controller.machinePoolInformer,
+					controller.machinePoolResource,
+					testConfig.machinePool,
+				)
+			}
+
+			nodegroups, err := controller.nodeGroups()
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			if l := len(nodegroups); l != 1 {
+				t.Fatalf("expected 1 nodegroup, got %d", l)
+			}
+
+			ng := nodegroups[0].(*nodegroup)
+
+			node := &corev1.Node{
+				Spec: corev1.NodeSpec{
+					ProviderID: tc.nodeProviderID,
+				},
+			}
+
+			err = ng.DeleteNodes(context.Background(), []*corev1.Node{node})
+			if tc.expectAllowed {
+				if err != nil {
+					t.Fatalf("expected scale-down to be allowed, got error: %v", err)
+				}
+			} else {
+				if err == nil {
+					t.Fatal("expected scale-down to be rejected, but got no error")
+				}
+			}
+		})
+	}
+}
+
 func validateCSIDrivers(t *testing.T, expectedDrivers []storagev1.CSINodeDriver, gotDrivers []storagev1.CSINodeDriver) {
 	t.Helper()
 	for _, gotDriver := range gotDrivers {
@@ -2231,5 +2685,80 @@ func validateCSIDrivers(t *testing.T, expectedDrivers []storagev1.CSINodeDriver,
 		if !foundDriver {
 			t.Fatalf("Expected CSI driver %s not found in got drivers", gotDriver.Name)
 		}
+	}
+}
+
+// TestNodeGroupTemplateNodeInfoWithoutInfrastructureAccess verifies that
+// nodeGroups discovery and TemplateNodeInfo succeed using capacity annotations
+// when the autoscaler lacks RBAC access to infrastructure machine templates.
+func TestNodeGroupTemplateNodeInfoWithoutInfrastructureAccess(t *testing.T) {
+	annotations := map[string]string{
+		nodeGroupMinSizeAnnotationKey: "0",
+		nodeGroupMaxSizeAnnotationKey: "5",
+		cpuKey:                        "2",
+		memoryKey:                     "4Gi",
+	}
+
+	for _, scalableType := range []string{"MachineSet", "MachineDeployment"} {
+		t.Run(scalableType, func(t *testing.T) {
+			builder := NewTestConfigBuilder()
+			if scalableType == "MachineSet" {
+				builder = builder.ForMachineSet()
+			} else {
+				builder = builder.ForMachineDeployment()
+			}
+			testConfig := builder.
+				WithNodeCount(0).
+				WithAnnotations(annotations).
+				Build()
+
+			controller := NewTestMachineController(t)
+			defer controller.Stop()
+			if err := controller.AddTestConfigs(testConfig); err != nil {
+				t.Fatal(err)
+			}
+
+			controller.dynamicClientset.PrependReactor("list", "machinetemplates", func(action clientgotesting.Action) (bool, runtime.Object, error) {
+				return true, nil, apierrors.NewForbidden(
+					schema.GroupResource{Group: "infrastructure.cluster.x-k8s.io", Resource: "machinetemplates"},
+					"",
+					fmt.Errorf("machinetemplates is forbidden"),
+				)
+			})
+			controller.managementClientset.PrependReactor("create", "selfsubjectaccessreviews", func(action clientgotesting.Action) (bool, runtime.Object, error) {
+				createAction, ok := action.(clientgotesting.CreateAction)
+				if !ok {
+					return false, nil, nil
+				}
+				sar, ok := createAction.GetObject().(*authv1.SelfSubjectAccessReview)
+				if !ok {
+					return false, nil, nil
+				}
+				sar = sar.DeepCopy()
+				sar.Status.Allowed = false
+				return true, sar, nil
+			})
+
+			nodegroups, err := controller.nodeGroups()
+			if err != nil {
+				t.Fatalf("unexpected error listing nodegroups: %v", err)
+			}
+			if len(nodegroups) != 1 {
+				t.Fatalf("expected 1 nodegroup, got %d", len(nodegroups))
+			}
+
+			nodeInfo, err := nodegroups[0].TemplateNodeInfo(context.Background())
+			if err != nil {
+				t.Fatalf("unexpected error building TemplateNodeInfo: %v", err)
+			}
+			expectedCPU := resource.MustParse("2")
+			expectedMem := resource.MustParse("4Gi")
+			if gotCPU := nodeInfo.Node().Status.Capacity[corev1.ResourceCPU]; expectedCPU.Cmp(gotCPU) != 0 {
+				t.Errorf("expected CPU capacity %v, got %v", expectedCPU, gotCPU)
+			}
+			if gotMem := nodeInfo.Node().Status.Capacity[corev1.ResourceMemory]; expectedMem.Cmp(gotMem) != 0 {
+				t.Errorf("expected memory capacity %v, got %v", expectedMem, gotMem)
+			}
+		})
 	}
 }

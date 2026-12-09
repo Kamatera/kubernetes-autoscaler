@@ -1,0 +1,56 @@
+suite: admission controller TLS validations
+templates:
+  - admission-controller-validations.yaml
+  - admission-controller-deployment.yaml
+tests:
+  - it: rejects configuration with no TLS certificate source
+    template: admission-controller-validations.yaml
+    set:
+      admissionController.registerWebhook: false
+      admissionController.tls.create: false
+      admissionController.certManager.enabled: false
+    asserts:
+      - failedTemplate:
+          errorPattern: "No TLS certificate source configured"
+
+  - it: accepts tls.create as the only TLS certificate source
+    template: admission-controller-deployment.yaml
+    set:
+      admissionController.registerWebhook: false
+      admissionController.tls.create: true
+      admissionController.certManager.enabled: false
+    asserts:
+      - isKind:
+          of: Deployment
+
+  - it: accepts registerWebhook as the only TLS certificate source
+    template: admission-controller-deployment.yaml
+    set:
+      admissionController.registerWebhook: true
+      admissionController.tls.create: false
+      admissionController.certManager.enabled: false
+    asserts:
+      - isKind:
+          of: Deployment
+
+  - it: accepts certManager as the only TLS certificate source
+    template: admission-controller-deployment.yaml
+    set:
+      admissionController.registerWebhook: false
+      admissionController.tls.create: false
+      admissionController.certManager.enabled: true
+      admissionController.certManager.createSelfSignedIssuer.enabled: true
+    asserts:
+      - isKind:
+          of: Deployment
+
+  - it: rejects certManager together with registerWebhook
+    template: admission-controller-validations.yaml
+    set:
+      admissionController.registerWebhook: true
+      admissionController.tls.create: false
+      admissionController.certManager.enabled: true
+      admissionController.certManager.createSelfSignedIssuer.enabled: true
+    asserts:
+      - failedTemplate:
+          errorPattern: "cannot both be true"

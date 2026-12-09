@@ -28,6 +28,7 @@ import (
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	vpa_types "k8s.io/autoscaler/vertical-pod-autoscaler/pkg/apis/autoscaling.k8s.io/v1"
 	"k8s.io/autoscaler/vertical-pod-autoscaler/pkg/features"
+	"k8s.io/autoscaler/vertical-pod-autoscaler/pkg/utils/annotations"
 	"k8s.io/autoscaler/vertical-pod-autoscaler/pkg/utils/test"
 	"k8s.io/autoscaler/vertical-pod-autoscaler/test/e2e/utils"
 	"k8s.io/kubernetes/test/e2e/framework"
@@ -416,6 +417,24 @@ var _ = AdmissionControllerE2eDescribe("Admission-controller", func() {
 		podName := podList.Items[0].Name
 		ginkgo.By(fmt.Sprintf("Modifying pod %v.", podName))
 		AnnotatePod(f, podName, "someAnnotation", "someValue")
+	})
+
+	ginkgo.It("applies recommendation from a VPA with `UpdateMode: Initial` when a VPA with `UpdateMode: Off` also matches the target", func() {
+		d := NewHamsterDeploymentWithResources(f, ParseQuantityOrDie("100m") /*cpu*/, ParseQuantityOrDie("100Mi") /*memory*/)
+
+		ginkgo.By("Setting up VPA CRD with updateMode: Off")
+		installHamsterVPA(f, "1-hamster-vpa-off", vpa_types.UpdateModeOff, "500m", "500Mi")
+
+		ginkgo.By("Setting up a VPA CRD with updateMode: Initial")
+		installHamsterVPA(f, "2-hamster-vpa", vpa_types.UpdateModeInitial, "250m", "200Mi")
+
+		ginkgo.By("Setting up a hamster deployment")
+		podList := utils.StartDeploymentPods(f, d)
+
+		for _, pod := range podList.Items {
+			gomega.Expect(pod.Spec.Containers[0].Resources.Requests[apiv1.ResourceCPU]).To(gomega.Equal(ParseQuantityOrDie("250m")))
+			gomega.Expect(pod.Spec.Containers[0].Resources.Requests[apiv1.ResourceMemory]).To(gomega.Equal(ParseQuantityOrDie("200Mi")))
+		}
 	})
 
 	ginkgo.It("keeps limits equal to request", func() {
@@ -1315,6 +1334,34 @@ var _ = AdmissionControllerE2eDescribe("Admission-controller", func() {
 		podList := utils.StartDeploymentPods(f, d)
 		pod := podList.Items[0]
 		gomega.Expect(pod.Spec.Containers[0].Resources.Requests.Cpu().Cmp(initialCPU)).To(gomega.Equal(0))
+	})
+
+	f.It("doesn't boost CPU on pod creation when the container has no CPU request and VPA update mode is Off", framework.WithFeatureGate(features.CPUStartupBoost), func() {
+		d := NewHamsterDeployment(f)
+		d.Spec.Replicas = new(int32(1))
+		d.Spec.Template.Spec.Containers[0].Resources.Requests = apiv1.ResourceList{
+			apiv1.ResourceMemory: ParseQuantityOrDie("100Mi"),
+		}
+
+		ginkgo.By("Setting up a VPA with updateMode Off and a startup boost policy")
+		containerName := utils.GetHamsterContainerNameByIndex(0)
+		factor := int32(2)
+		vpaCRD := test.VerticalPodAutoscaler().
+			WithName("hamster-vpa").
+			WithNamespace(f.Namespace.Name).
+			WithTargetRef(utils.HamsterTargetRef).
+			WithContainer(containerName).
+			WithUpdateMode(vpa_types.UpdateModeOff).
+			WithCPUStartupBoost(vpa_types.FactorStartupBoostType, &factor, nil, 15).
+			Get()
+		utils.InstallVPA(f, vpaCRD)
+
+		ginkgo.By("Starting the deployment and verifying the pod is NOT boosted")
+		podList := utils.StartDeploymentPods(f, d)
+		pod := podList.Items[0]
+		_, hasCPURequest := pod.Spec.Containers[0].Resources.Requests[apiv1.ResourceCPU]
+		gomega.Expect(hasCPURequest).To(gomega.BeFalse(), "a CPU request was added to a container that had none")
+		gomega.Expect(pod.Annotations).NotTo(gomega.HaveKey(annotations.GetStartupCPUBoostAnnotationKey(containerName)))
 	})
 })
 

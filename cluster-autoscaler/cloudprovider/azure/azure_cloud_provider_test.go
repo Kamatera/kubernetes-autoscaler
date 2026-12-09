@@ -17,32 +17,77 @@ limitations under the License.
 package azure
 
 import (
+	"context"
 	"fmt"
 	"testing"
+	"time"
 
-	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/compute/armcompute/v6"
+	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/compute/armcompute/v7"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/containerservice/armcontainerservice/v8"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/resources/armresources"
 
 	apiv1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/kubernetes/fake"
 	"k8s.io/utils/ptr"
 
-	"k8s.io/autoscaler/cluster-autoscaler/cloudprovider"
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/virtualmachineclient/mock_virtualmachineclient"
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/virtualmachinescalesetclient/mock_virtualmachinescalesetclient"
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/virtualmachinescalesetvmclient/mock_virtualmachinescalesetvmclient"
 	providerazureconsts "sigs.k8s.io/cloud-provider-azure/pkg/consts"
 	providerazureconfig "sigs.k8s.io/cloud-provider-azure/pkg/provider/config"
+	"sigs.k8s.io/cluster-autoscaler/pkg/cloudprovider"
+	"sigs.k8s.io/cluster-autoscaler/pkg/clusterstate"
+	"sigs.k8s.io/cluster-autoscaler/pkg/config"
+	ca_context "sigs.k8s.io/cluster-autoscaler/pkg/context"
+	"sigs.k8s.io/cluster-autoscaler/pkg/core/scaleup/orchestrator"
+	coretest "sigs.k8s.io/cluster-autoscaler/pkg/core/test"
+	"sigs.k8s.io/cluster-autoscaler/pkg/estimator"
+	processorstest "sigs.k8s.io/cluster-autoscaler/pkg/processors/test"
+	"sigs.k8s.io/cluster-autoscaler/pkg/resourcequotas"
+	kubeutil "sigs.k8s.io/cluster-autoscaler/pkg/utils/kubernetes"
+	"sigs.k8s.io/cluster-autoscaler/pkg/utils/taints"
 
 	"github.com/Azure/go-autorest/autorest/azure"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 )
 
+type testAzureClientMocks struct {
+	vmssClient   *mock_virtualmachinescalesetclient.MockInterface
+	vmssVMClient *mock_virtualmachinescalesetvmclient.MockInterface
+	vmClient     *mock_virtualmachineclient.MockInterface
+	deleteClient *MockVMSSDeleteClient
+}
+
+// testAzureProviderFixture is the Azure side of the test graph: provider and
+// manager backed by overridable Azure SDK client mocks, without CAS core.
+// Use this to test Azure-specific discovery, caching, and resizing without
+// running core scaling decisions.
+type testAzureProviderFixture struct {
+	manager  *AzureManager
+	provider *AzureCloudProvider
+	mocks    *testAzureClientMocks
+}
+
 func newTestAzureManager(t *testing.T) *AzureManager {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
+	t.Helper()
+	return newTestProviderWithMocks(t).manager
+}
+
+func newTestProvider(t *testing.T) *AzureCloudProvider {
+	t.Helper()
+	return newTestProviderWithMocks(t).provider
+}
+
+// newTestProviderWithMocks builds the Azure provider and manager with default,
+// overridable Azure SDK mocks. Use it for provider-only tests that need to set
+// API expectations or inspect the provider's cache.
+func newTestProviderWithMocks(t *testing.T) *testAzureProviderFixture {
+	t.Helper()
+	// Don't need to return this or register cleanup; gomock.NewController registers cleanup with t automatically.
+	ctrl := gomock.NewController(t, gomock.WithOverridableExpectations())
 
 	expectedScaleSets := newTestVMSSList(3, "test-asg", "eastus", armcompute.OrchestrationModeUniform)
 	expectedVMSSVMs := newTestVMSSVMList(3)
@@ -53,6 +98,9 @@ func newTestAzureManager(t *testing.T) *AzureManager {
 	mockVMClient := mock_virtualmachineclient.NewMockInterface(ctrl)
 	expectedVMs := newTestVMList(3)
 	mockVMClient.EXPECT().List(gomock.Any(), "rg").Return(expectedVMs, nil).AnyTimes()
+	mockDeleteClient := NewMockVMSSDeleteClient(ctrl)
+	mockDeleteClient.EXPECT().BeginDeleteInstances(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(nil, nil).AnyTimes()
+	mockDeleteClient.EXPECT().BeginCreateOrUpdate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(nil, nil).AnyTimes()
 
 	manager := &AzureManager{
 		env:                  azure.PublicCloud,
@@ -71,13 +119,7 @@ func newTestAzureManager(t *testing.T) *AzureManager {
 			virtualMachineScaleSetsClient:   mockVMSSClient,
 			virtualMachineScaleSetVMsClient: mockVMSSVMClient,
 			virtualMachinesClient:           mockVMClient,
-			// Create a mock for the delete client interface with default expectations
-			vmssClientForDelete: func() VMSSDeleteClient {
-				mock := NewMockVMSSDeleteClient(ctrl)
-				mock.EXPECT().BeginDeleteInstances(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(nil, nil).AnyTimes()
-				mock.EXPECT().BeginCreateOrUpdate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(nil, nil).AnyTimes()
-				return mock
-			}(),
+			vmssClientForDelete:             mockDeleteClient,
 			deploymentClient: &DeploymentClientMock{
 				FakeStore: map[string]armresources.DeploymentExtended{
 					"deployment": {
@@ -105,18 +147,91 @@ func newTestAzureManager(t *testing.T) *AzureManager {
 	assert.NoError(t, error)
 
 	manager.azureCache = cache
-	return manager
-}
-
-func newTestProvider(t *testing.T) *AzureCloudProvider {
-	manager := newTestAzureManager(t)
 	resourceLimiter := cloudprovider.NewResourceLimiter(
 		map[string]int64{cloudprovider.ResourceNameCores: 1, cloudprovider.ResourceNameMemory: 10000000},
 		map[string]int64{cloudprovider.ResourceNameCores: 10, cloudprovider.ResourceNameMemory: 100000000})
 
-	return &AzureCloudProvider{
-		azureManager:    manager,
-		resourceLimiter: resourceLimiter,
+	return &testAzureProviderFixture{
+		manager: manager,
+		provider: &AzureCloudProvider{
+			azureManager:    manager,
+			resourceLimiter: resourceLimiter,
+		},
+		mocks: &testAzureClientMocks{
+			vmssClient:   mockVMSSClient,
+			vmssVMClient: mockVMSSVMClient,
+			vmClient:     mockVMClient,
+			deleteClient: mockDeleteClient,
+		},
+	}
+}
+
+// testAutoscalerCoreFixture is the provider-independent planning side of the
+// test graph: real autoscaling context, cluster state, and scale-up orchestration
+// backed by fake Kubernetes clients.
+type testAutoscalerCoreFixture struct {
+	autoscalingCtx *ca_context.AutoscalingContext
+	registry       *clusterstate.ClusterStateRegistry
+	scaleUp        *orchestrator.ScaleUpOrchestrator
+}
+
+func newTestAutoscalerCore(t *testing.T, provider cloudprovider.CloudProvider) *testAutoscalerCoreFixture {
+	t.Helper()
+
+	options := config.AutoscalingOptions{
+		MaxCoresTotal:                  1000,
+		MaxMemoryTotal:                 1 << 40,
+		MaxNodeGroupBinpackingDuration: time.Second,
+		NodeGroupDefaults: config.NodeGroupAutoscalingOptions{
+			MaxNodeProvisionTime: 15 * time.Minute,
+		},
+	}
+	processors, templates := processorstest.NewTestProcessors(options)
+	listers := kubeutil.NewListerRegistry(nil, nil, kubeutil.NewTestPodLister(nil), nil, nil, nil, nil, nil, nil)
+	autoscalingCtx, err := coretest.NewScaleTestAutoscalingContext(options, fake.NewClientset(),
+		listers, provider, nil, nil, templates)
+	require.NoError(t, err)
+	require.NoError(t, autoscalingCtx.ClusterSnapshot.SetClusterState(t.Context(), nil, nil, nil, nil))
+
+	registry := clusterstate.NewNotifiedClusterStateRegistry(provider, autoscalingCtx.LogRecorder,
+		coretest.NewBackoff(), processors.NodeGroupConfigProcessor, templates,
+		clusterstate.WithScaleStateNotifier(processors.ScaleStateNotifier))
+	trackerFactory := resourcequotas.NewTrackerFactory(resourcequotas.TrackerOptions{
+		QuotaProvider:            resourcequotas.NewCloudQuotasProvider(provider),
+		CustomResourcesProcessor: processors.CustomResourcesProcessor,
+	})
+	estimatorBuilder, err := estimator.NewEstimatorBuilder(estimator.BinpackingEstimatorName,
+		estimator.NewThresholdBasedEstimationLimiter(nil), estimator.NewDecreasingPodOrderer(), nil, false)
+	require.NoError(t, err)
+	scaleUp := orchestrator.New()
+	scaleUp.Initialize(&autoscalingCtx, processors, registry, estimatorBuilder, taints.TaintConfig{}, trackerFactory)
+
+	return &testAutoscalerCoreFixture{
+		autoscalingCtx: &autoscalingCtx,
+		registry:       registry,
+		scaleUp:        scaleUp,
+	}
+}
+
+// testAzureAutoscalerFixture connects the Azure provider fixture to the core
+// fixture for in-process scaling tests. Use this to test things end to end without a live Azure or Kubernetes API.
+type testAzureAutoscalerFixture struct {
+	azure *testAzureProviderFixture
+	core  *testAutoscalerCoreFixture
+}
+
+// newTestAzureAutoscaler connects the Azure provider to real CAS planning and
+// scale-up components. Use it for end-to-end, in-process tests of scale-up,
+// resize failures, and backoff without live Azure or Kubernetes APIs.
+func newTestAzureAutoscaler(t *testing.T) *testAzureAutoscalerFixture {
+	t.Helper()
+	fixture := newTestProviderWithMocks(t)
+	core := newTestAutoscalerCore(t, fixture.provider)
+	// propagate core limits to the Azure provider.
+	fixture.provider.resourceLimiter = ca_context.NewResourceLimiterFromAutoscalingOptions(core.autoscalingCtx.AutoscalingOptions)
+	return &testAzureAutoscalerFixture{
+		azure: fixture,
+		core:  core,
 	}
 }
 
@@ -136,7 +251,7 @@ func TestName(t *testing.T) {
 
 func TestNodeGroups(t *testing.T) {
 	provider := newTestProvider(t)
-	assert.Equal(t, len(provider.NodeGroups()), 0)
+	assert.Equal(t, len(provider.NodeGroups(context.Background())), 0)
 
 	registered := provider.azureManager.RegisterNodeGroup(
 		newTestScaleSet(provider.azureManager, "test-asg"),
@@ -146,7 +261,7 @@ func TestNodeGroups(t *testing.T) {
 		newTestVMsPool(provider.azureManager),
 	)
 	assert.True(t, registered)
-	assert.Equal(t, len(provider.NodeGroups()), 2)
+	assert.Equal(t, len(provider.NodeGroups(context.Background())), 2)
 }
 
 func TestHasInstance(t *testing.T) {
@@ -190,7 +305,7 @@ func TestHasInstance(t *testing.T) {
 		Return(fakeAPListPager).AnyTimes()
 
 	// Register node groups
-	assert.Equal(t, len(provider.NodeGroups()), 0)
+	assert.Equal(t, len(provider.NodeGroups(context.Background())), 0)
 	registered := provider.azureManager.RegisterNodeGroup(
 		newTestScaleSet(provider.azureManager, "test-asg"),
 	)
@@ -202,7 +317,7 @@ func TestHasInstance(t *testing.T) {
 	)
 	provider.azureManager.explicitlyConfigured[vmsNodeGroupName] = true
 	assert.True(t, registered)
-	assert.Equal(t, len(provider.NodeGroups()), 2)
+	assert.Equal(t, len(provider.NodeGroups(context.Background())), 2)
 
 	// Refresh cache
 	provider.azureManager.forceRefresh()
@@ -218,6 +333,95 @@ func TestHasInstance(t *testing.T) {
 	hasInstance, err = provider.azureManager.azureCache.HasInstance(vmsPoolNode.Spec.ProviderID)
 	assert.True(t, hasInstance)
 	assert.NoError(t, err)
+}
+
+func TestHasInstanceReportsDeletingNodesAsGone(t *testing.T) {
+	testCases := []struct {
+		name                        string
+		strictCacheUpdates          bool
+		expectDeletingBeforeRefresh bool
+	}{
+		{
+			name:                        "non-strict cache updates",
+			strictCacheUpdates:          false,
+			expectDeletingBeforeRefresh: true,
+		},
+		{
+			name:                        "strict cache updates",
+			strictCacheUpdates:          true,
+			expectDeletingBeforeRefresh: false,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			defer ctrl.Finish()
+
+			manager := newTestAzureManager(t)
+			manager.config.StrictCacheUpdates = tc.strictCacheUpdates
+
+			expectedScaleSets := newTestVMSSList(3, "test-asg", "eastus", armcompute.OrchestrationModeUniform)
+			expectedVMSSVMs := newTestVMSSVMList(3)
+
+			mockVMSSClient := mock_virtualmachinescalesetclient.NewMockInterface(ctrl)
+			mockVMSSClient.EXPECT().List(gomock.Any(), manager.config.ResourceGroup).Return(expectedScaleSets, nil).AnyTimes()
+			manager.azClient.virtualMachineScaleSetsClient = mockVMSSClient
+
+			mockVMSSVMClient := mock_virtualmachinescalesetvmclient.NewMockInterface(ctrl)
+			mockVMSSVMClient.EXPECT().ListVMInstanceView(gomock.Any(), manager.config.ResourceGroup, "test-asg").Return(expectedVMSSVMs, nil).AnyTimes()
+			manager.azClient.virtualMachineScaleSetVMsClient = mockVMSSVMClient
+
+			mockDeleteClient := NewMockVMSSDeleteClient(ctrl)
+			mockDeleteClient.EXPECT().BeginDeleteInstances(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(nil, nil).AnyTimes()
+			manager.azClient.vmssClientForDelete = mockDeleteClient
+
+			registered := manager.RegisterNodeGroup(newTestScaleSet(manager, "test-asg"))
+			manager.explicitlyConfigured["test-asg"] = true
+			assert.True(t, registered)
+			assert.NoError(t, manager.forceRefresh())
+
+			deletedNode := newApiNode(armcompute.OrchestrationModeUniform, 0)
+			survivingNode := newApiNode(armcompute.OrchestrationModeUniform, 1)
+
+			// Before the scale-down both instances are reported as present.
+			hasInstance, err := manager.azureCache.HasInstance(deletedNode.Spec.ProviderID)
+			assert.True(t, hasInstance)
+			assert.NoError(t, err)
+
+			scaleSet, ok := manager.azureCache.registeredNodeGroups[0].(*ScaleSet)
+			assert.True(t, ok)
+			assert.NoError(t, scaleSet.DeleteNodes(context.Background(), []*apiv1.Node{deletedNode}))
+
+			// In non-strict mode, deleting state is proactive. In strict mode, it is
+			// only reflected after refresh from Azure.
+			hasInstance, err = manager.azureCache.HasInstance(deletedNode.Spec.ProviderID)
+			if tc.expectDeletingBeforeRefresh {
+				assert.False(t, hasInstance)
+				assert.NoError(t, err)
+			} else {
+				assert.True(t, hasInstance)
+				assert.NoError(t, err)
+			}
+
+			// Simulate Azure still listing the VM in the Deleting provisioning state
+			// during the deletion window, then refresh the cache.
+			expectedVMSSVMs[0].Properties.ProvisioningState = ptr.To(VMProvisioningStateDeleting)
+			assert.NoError(t, manager.forceRefresh())
+
+			// The node being deleted must now be reported as gone (false, nil),
+			// even though it is still tracked by the node group.
+			hasInstance, err = manager.azureCache.HasInstance(deletedNode.Spec.ProviderID)
+			assert.False(t, hasInstance)
+			assert.NoError(t, err)
+			assert.NotNil(t, manager.azureCache.getInstanceFromCache(deletedNode.Spec.ProviderID))
+
+			// Nodes that are not being deleted continue to be reported as present.
+			hasInstance, err = manager.azureCache.HasInstance(survivingNode.Spec.ProviderID)
+			assert.True(t, hasInstance)
+			assert.NoError(t, err)
+		})
+	}
 }
 
 func TestUnownedInstancesFallbackToDeletionTaint(t *testing.T) {
@@ -263,7 +467,7 @@ func TestHasInstanceProviderIDErrorValidation(t *testing.T) {
 			ProviderID: "",
 		},
 	}
-	_, err := provider.HasInstance(nodeWithoutValidProviderID)
+	_, err := provider.HasInstance(context.Background(), nodeWithoutValidProviderID)
 	assert.Equal(t, "ProviderID for node: test-node is empty, skipped", err.Error())
 
 	// Test cases: Nodes with invalid ProviderID prefixes
@@ -283,7 +487,7 @@ func TestHasInstanceProviderIDErrorValidation(t *testing.T) {
 				ProviderID: providerID,
 			},
 		}
-		_, err := provider.HasInstance(invalidProviderIDNode)
+		_, err := provider.HasInstance(context.Background(), invalidProviderIDNode)
 		assert.Equal(t, "invalid azure ProviderID prefix for node: test-node, skipped", err.Error())
 	}
 }
@@ -324,7 +528,7 @@ func TestMixedNodeGroups(t *testing.T) {
 	mockAgentpoolclient.EXPECT().NewListPager(provider.azureManager.azureCache.clusterResourceGroup, provider.azureManager.azureCache.clusterName, nil).
 		Return(fakeAPListPager).AnyTimes()
 
-	assert.Equal(t, len(provider.NodeGroups()), 0)
+	assert.Equal(t, len(provider.NodeGroups(context.Background())), 0)
 	registered := provider.azureManager.RegisterNodeGroup(
 		newTestScaleSet(provider.azureManager, "test-asg"),
 	)
@@ -336,28 +540,28 @@ func TestMixedNodeGroups(t *testing.T) {
 	)
 	provider.azureManager.explicitlyConfigured[vmsNodeGroupName] = true
 	assert.True(t, registered)
-	assert.Equal(t, len(provider.NodeGroups()), 2)
+	assert.Equal(t, len(provider.NodeGroups(context.Background())), 2)
 
 	// refresh cache
 	provider.azureManager.forceRefresh()
 
 	// node from vmss pool
 	node := newApiNode(armcompute.OrchestrationModeUniform, 0)
-	group, err := provider.NodeGroupForNode(node)
+	group, err := provider.NodeGroupForNode(context.Background(), node)
 	assert.NoError(t, err)
 	assert.NotNil(t, group, "Group should not be nil")
 	assert.Equal(t, group.Id(), "test-asg")
-	assert.Equal(t, group.MinSize(), 1)
-	assert.Equal(t, group.MaxSize(), 5)
+	assert.Equal(t, group.MinSize(context.Background()), 1)
+	assert.Equal(t, group.MaxSize(context.Background()), 5)
 
 	// node from vms pool
 	vmsPoolNode := newVMsNode(0)
-	group, err = provider.NodeGroupForNode(vmsPoolNode)
+	group, err = provider.NodeGroupForNode(context.Background(), vmsPoolNode)
 	assert.NoError(t, err)
 	assert.NotNil(t, group, "Group should not be nil")
 	assert.Equal(t, group.Id(), vmsNodeGroupName)
-	assert.Equal(t, group.MinSize(), 3)
-	assert.Equal(t, group.MaxSize(), 10)
+	assert.Equal(t, group.MinSize(context.Background()), 3)
+	assert.Equal(t, group.MaxSize(context.Background()), 10)
 }
 
 func TestNodeGroupForNode(t *testing.T) {
@@ -393,19 +597,19 @@ func TestNodeGroupForNode(t *testing.T) {
 				newTestScaleSet(provider.azureManager, "test-asg"))
 			provider.azureManager.explicitlyConfigured["test-asg"] = true
 			assert.True(t, registered)
-			assert.Equal(t, len(provider.NodeGroups()), 1)
+			assert.Equal(t, len(provider.NodeGroups(context.Background())), 1)
 
 			node := newApiNode(orchMode, 0)
 			// refresh cache
 			provider.azureManager.forceRefresh()
-			group, err := provider.NodeGroupForNode(node)
+			group, err := provider.NodeGroupForNode(context.Background(), node)
 			assert.NoError(t, err)
 			assert.NotNil(t, group, "Group should not be nil")
 			assert.Equal(t, group.Id(), "test-asg")
-			assert.Equal(t, group.MinSize(), 1)
-			assert.Equal(t, group.MaxSize(), 5)
+			assert.Equal(t, group.MinSize(context.Background()), 1)
+			assert.Equal(t, group.MaxSize(context.Background()), 5)
 
-			hasInstance, err := provider.HasInstance(node)
+			hasInstance, err := provider.HasInstance(context.Background(), node)
 			assert.True(t, hasInstance)
 			assert.NoError(t, err)
 
@@ -415,11 +619,11 @@ func TestNodeGroupForNode(t *testing.T) {
 					ProviderID: "azure:///subscriptions/subscription/resourceGroups/test-resource-group/providers/Microsoft.Compute/virtualMachineScaleSets/test/virtualMachines/test-instance-id-not-in-group",
 				},
 			}
-			group, err = provider.NodeGroupForNode(nodeNotInGroup)
+			group, err = provider.NodeGroupForNode(context.Background(), nodeNotInGroup)
 			assert.NoError(t, err)
 			assert.Nil(t, group)
 
-			hasInstance, err = provider.HasInstance(nodeNotInGroup)
+			hasInstance, err = provider.HasInstance(context.Background(), nodeNotInGroup)
 			assert.False(t, hasInstance)
 			assert.Error(t, err)
 			assert.Equal(t, err, cloudprovider.ErrNotImplemented)
@@ -432,14 +636,14 @@ func TestNodeGroupForNodeWithNoProviderId(t *testing.T) {
 	registered := provider.azureManager.RegisterNodeGroup(
 		newTestScaleSet(provider.azureManager, "test-asg"))
 	assert.True(t, registered)
-	assert.Equal(t, len(provider.NodeGroups()), 1)
+	assert.Equal(t, len(provider.NodeGroups(context.Background())), 1)
 
 	node := &apiv1.Node{
 		Spec: apiv1.NodeSpec{
 			ProviderID: "",
 		},
 	}
-	group, err := provider.NodeGroupForNode(node)
+	group, err := provider.NodeGroupForNode(context.Background(), node)
 
 	assert.NoError(t, err)
 	assert.Equal(t, group, nil)
