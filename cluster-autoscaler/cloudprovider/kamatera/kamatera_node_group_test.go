@@ -362,6 +362,33 @@ func TestNodeGroup_TargetSize_ExcludesStaleCreatingInstances(t *testing.T) {
 	assert.Equal(t, 3, targetSize)
 }
 
+func TestNodeGroup_DeleteMissingFailedCreate(t *testing.T) {
+	for _, keepPoweredOff := range []bool{true, false} {
+		t.Run(fmt.Sprintf("keepPoweredOff=%v", keepPoweredOff), func(t *testing.T) {
+			ctx := context.Background()
+			client := &kamateraClientMock{}
+			manager := &manager{
+				client:    client,
+				config:    &kamateraConfig{providerIDPrefix: "rke2://"},
+				instances: make(map[string]*Instance),
+			}
+			failed := manager.addCreatingInstance("failed", "create", nil)
+			group := &NodeGroup{
+				manager:             manager,
+				instances:           map[string]*Instance{failed.Id: failed},
+				poweroffOnScaleDown: keepPoweredOff,
+			}
+			client.On("getCommandStatus", ctx, "create").Return(CommandStatusError, nil).Once()
+			failed.refresh(client, "rke2://", false)
+			node := &apiv1.Node{Spec: apiv1.NodeSpec{ProviderID: failed.Id}}
+			assert.NoError(t, group.DeleteNodes([]*apiv1.Node{node}))
+			assert.NotContains(t, group.instances, failed.Id)
+			assert.NotContains(t, manager.snapshotInstances(), failed.Id)
+			client.AssertExpectations(t)
+		})
+	}
+}
+
 func TestNodeGroup_DeleteNodes(t *testing.T) {
 	tests := []struct {
 		name                string

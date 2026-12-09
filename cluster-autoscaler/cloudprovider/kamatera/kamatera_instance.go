@@ -45,6 +45,9 @@ type Instance struct {
 	// requiresNodeBeforeAdoption prevents an externally powered-on, unmanaged server from being
 	// treated as running until it has registered as a Kubernetes node.
 	requiresNodeBeforeAdoption bool
+
+	// Set by refresh when the server is absent from a successful list response.
+	missingFromServerList bool
 }
 
 // InstanceErrorCode represents error codes for instance operations
@@ -214,6 +217,7 @@ func (i *Instance) visibleToAutoscaler() bool {
 func (i *Instance) refresh(
 	client kamateraAPIClient, providerIDPrefix string, hasServer bool,
 ) (needToDelete bool, needToHandleScaleDown bool) {
+	i.missingFromServerList = !hasServer
 	needToHandleScaleDown = false
 	ctx := context.Background()
 	serverName := parseKamateraProviderID(providerIDPrefix, i.Id)

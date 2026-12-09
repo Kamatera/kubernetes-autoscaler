@@ -113,7 +113,7 @@ func (n *NodeGroup) DeleteNodes(nodes []*apiv1.Node) error {
 	klog.V(2).Infof("Deleting %d nodes from node group %s", len(nodes), n.id)
 	numPoweredOffInstances := 0
 	for _, instance := range n.instances {
-		if !instance.PowerOn || instance.StatusCommandCode == InstanceCommandPoweroff {
+		if !instance.missingFromServerList && (!instance.PowerOn || instance.StatusCommandCode == InstanceCommandPoweroff) {
 			numPoweredOffInstances++
 		}
 	}
@@ -125,6 +125,16 @@ func (n *NodeGroup) DeleteNodes(nodes []*apiv1.Node) error {
 		if instance == nil {
 			return fmt.Errorf("Failed to delete node %q with provider ID %q: cannot find this node in the node group",
 				node.Name, node.Spec.ProviderID)
+		}
+		// A failed create may leave only a local record. Forget it before a
+		// subsequent scale-up can select it as a powered-off server.
+		if instance.missingFromServerList && instance.Status.State == cloudprovider.InstanceCreating &&
+			instance.Status.ErrorInfo != nil && instance.StatusCommandId == "" {
+			n.manager.instancesMu.Lock()
+			delete(n.manager.instances, instance.Id)
+			delete(n.instances, instance.Id)
+			n.manager.instancesMu.Unlock()
+			continue
 		}
 		powerOffOnScaleDown := n.poweroffOnScaleDown && (n.poweroffOnScaleDownMaxServers == 0 || numPoweredOffInstances < n.poweroffOnScaleDownMaxServers)
 		err = instance.delete(n.manager.client, n.manager.config.providerIDPrefix, powerOffOnScaleDown)
